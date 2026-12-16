@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Plan Studio</title>
+<meta name="description" content="Draw floor plans with dimensions, make construction drawings, and walk through them in 3D.">
+<meta name="theme-color" content="#151a22">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Plan Studio">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/style.css">
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+<div id="home">
+  <header class="hhead">
+    <img src="icons/icon-192.png" alt="">
+    <div><b>Plan Studio</b><small>Floor plans · construction drawings · 3D walk-through</small></div>
+  </header>
+  <div class="hacts">
+    <button id="bNew" class="primary">+ New plan</button>
+    <button id="bImport">Open a backup file</button>
+    <input type="file" id="fImport" accept=".json,application/json" hidden>
+  </div>
+  <div id="plist"></div>
+  <p class="foot">Plans are saved only on this device; nothing is uploaded. Use “Save a backup file” (⋯ on a plan) to keep a copy or move it to another device.</p>
+</div>
+
+<div id="editor" hidden>
+  <header class="ebar">
+    <button id="bHome" aria-label="All plans"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <div id="pname"></div>
+    <button id="bUndo" aria-label="Undo"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/></svg></button>
+    <button id="bRedo" aria-label="Redo"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 000 12h3"/></svg></button>
+    <button id="bMenu" aria-label="Plan settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 01-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 010-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 014 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 010 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg></button>
+  </header>
+  <nav id="modes" class="seg"><button data-mode="2d" class="on">2D Plan</button><button data-mode="3d">3D</button><button data-mode="sheet">Sheet</button></nav>
+  <main id="stage">
+    <canvas id="plan"></canvas>
+    <div id="view3d" hidden></div>
+    <div id="sheet" hidden></div>
+  </main>
+  <section id="props" hidden></section>
+  <div id="wallbar" class="bar" hidden>
+    <p id="wbHint"></p>
+    <div class="wbrow">
+      <label>Length<span class="pair"><input data-ft="wl" inputmode="numeric" placeholder="0" aria-label="Wall length, feet"><i>ft</i><input data-in="wl" inputmode="decimal" placeholder="0" aria-label="Wall length, inches"><i>in</i></span></label>
+      <div class="dirs" aria-label="Direction">
+        <button data-dir="225" aria-label="Up left">↖</button><button data-dir="270" aria-label="Up">↑</button><button data-dir="315" aria-label="Up right">↗</button>
+        <button data-dir="180" aria-label="Left">←</button><span></span><button data-dir="0" aria-label="Right">→</button>
+        <button data-dir="135" aria-label="Down left">↙</button><button data-dir="90" aria-label="Down">↓</button><button data-dir="45" aria-label="Down right">↘</button>
+      </div>
+      <button id="wbDone" class="primary" hidden>Done</button>
+    </div>
+  </div>
+  <div id="roombar" class="bar" hidden>
+    <p>Type the room's inside size, or drag a box on the grid.</p>
+    <div class="wbrow">
+      <label>Width<span class="pair"><input data-ft="rw" inputmode="numeric" value="12" aria-label="Width, feet"><i>ft</i><input data-in="rw" inputmode="decimal" value="0" aria-label="Width, inches"><i>in</i></span></label>
+      <label>Length<span class="pair"><input data-ft="rl" inputmode="numeric" value="10" aria-label="Length, feet"><i>ft</i><input data-in="rl" inputmode="decimal" value="0" aria-label="Length, inches"><i>in</i></span></label>
+      <button id="rbAdd" class="primary">Add room</button>
+    </div>
+  </div>
+  <nav id="toolbar">
+    <button data-tool="select" class="on"><svg viewBox="0 0 24 24"><path d="M5 3l6 17 2.5-7.5L21 10z"/></svg>Select</button>
+    <button data-tool="wall"><svg viewBox="0 0 24 24"><path d="M4 20V5h16"/><circle cx="4" cy="20" r="1.6"/><circle cx="20" cy="5" r="1.6"/></svg>Wall</button>
+    <button data-tool="room"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1"/><path d="M4 12h6"/></svg>Room</button>
+    <button id="tAdd"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Add</button>
+    <button id="tFit"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>Fit</button>
+  </nav>
+  <section id="library" hidden></section>
+</div>
+<div id="toast" role="status"></div>
+<div id="modal" hidden></div>
+</body>
+</html>
