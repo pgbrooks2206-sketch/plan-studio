@@ -267,7 +267,7 @@ export class PlanEditor {
     this.view = { cx: 120, cy: 100, s: 2 };          // plan point at the screen center, pixels per inch
     this.tool = "select";
     this.ptrs = new Map();
-    this.chain = null;                                  // wall drawing: { pts: [...] }
+    this.chain = null;                                  // wall drawing: { pts: [...], marks: [undo state each corner was made in] }
     this.cursor = null;
     this.rect = null;                                   // room drawing preview
     this.ghost = null;                                  // dragging from the library
@@ -548,7 +548,7 @@ export class PlanEditor {
     this.downAt = { s, p, t: performance.now() };
     if (this.tool === "wall") {
       const q = this.snapPoint(p, this.chain ? this.chain.pts[this.chain.pts.length - 1] : null);
-      if (!this.chain) { this.chain = { pts: [q] }; this.chainFresh = true; } else this.chainFresh = false;
+      if (!this.chain) { this.chain = { pts: [q], marks: [this.app.cur] }; this.chainFresh = true; } else this.chainFresh = false;
       this.cursor = q; this.draw(); return;
     }
     if (this.tool === "room") { const q = this.snapPoint(p, null); this.rect = { a: q, b: q }; this.draw(); return; }
@@ -670,7 +670,7 @@ export class PlanEditor {
       if (G.dist(q, from) >= 6) {
         this.app.addWall(from, q);
         if (G.dist(q, pts[0]) < 0.5 && pts.length >= 2) { this.endChain(); this.app.toast("Room closed"); return; }
-        pts.push({ x: q.x, y: q.y });
+        pts.push({ x: q.x, y: q.y }); this.chain.marks?.push(this.app.cur);
       } else if (!this.chainFresh && tap && pts.length >= 2 && performance.now() - (this.lastTapT || 0) < 450) {
         this.endChain(); return;                                                               // double tap the last point: done
       }
@@ -702,15 +702,29 @@ export class PlanEditor {
     this.app.onChainChange?.();
   }
 
+  /** After undo/redo: step the wall being drawn back (or forward) to match the walls that exist now. */
+  syncChain() {
+    const ch = this.chain;
+    if (!ch || !ch.marks || ch.marks.length !== ch.pts.length) return;
+    const live = (m) => m === this.app.cur || this.app.past.includes(m);
+    ch.undone = ch.undone || [];
+    while (ch.undone.length && live(ch.undone[ch.undone.length - 1].m)) { const u = ch.undone.pop(); ch.pts.push(u.p); ch.marks.push(u.m); }
+    while (ch.pts.length && !live(ch.marks[ch.marks.length - 1])) ch.undone.push({ p: ch.pts.pop(), m: ch.marks.pop() });
+    if (ch.pts.length < 2) { this.endChain(); return; }       // every wall of this run is undone: start fresh
+    this.chainFresh = false; this.cursor = null; this.guides = [];
+    this.draw();
+    this.app.onChainChange?.();
+  }
+
   /** Typed wall: add a segment of length L (inches) in direction deg from the last chain point. */
   typedWall(L, deg) {
-    if (!this.chain) this.chain = { pts: [this.snapPoint(this.centerPlan(), null)] };
+    if (!this.chain) this.chain = { pts: [this.snapPoint(this.centerPlan(), null)], marks: [this.app.cur] };
     const pts = this.chain.pts, from = pts[pts.length - 1];
     const to = G.add(from, { x: Math.cos(deg * Math.PI / 180) * L, y: Math.sin(deg * Math.PI / 180) * L });
     const q = { x: Math.round(to.x * 8) / 8, y: Math.round(to.y * 8) / 8 };
     this.app.addWall(from, q);
     if (G.dist(q, pts[0]) < 0.5 && pts.length >= 2) { this.endChain(); this.app.toast("Room closed"); return; }
-    pts.push(q);
+    pts.push(q); this.chain.marks?.push(this.app.cur);
     this.chainFresh = false;
     this.draw();
   }

@@ -52,6 +52,7 @@ const app = {
     this.project = JSON.parse(this.cur);
     if (this.sel && !this.find(this.sel)) this.sel = null;
     this.wallsChanged(); this.refresh(); this.save();
+    this.editor.syncChain();
   },
   save() {
     clearTimeout(this.saveT);
@@ -724,7 +725,13 @@ function init() {
   document.addEventListener("keydown", (e) => {
     if (!app.project || app.mode !== "2d" || /INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName)) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? app.redo() : app.undo(); }
-    else if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); app.deleteSel(); }
+    else if (e.key === "Delete" || e.key === "Backspace") {
+      e.preventDefault();
+      const ch = app.editor.chain;
+      if (ch && ch.pts.length >= 2) app.undo();                           // drawing walls: take back the last one
+      else if (ch) { app.editor.endChain(); }
+      else app.deleteSel();
+    }
     else if (e.key === "Escape") { if (app.editor.chain) { app.editor.endChain(); updateWallbar(); } else app.select(null); }
     else if (e.key.toLowerCase() === "r" && app.sel && app.sel.kind === "item") { const it = app.find(app.sel); it.rot = (it.rot + 90) % 360; app.commit(); }
   });
