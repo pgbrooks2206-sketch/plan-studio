@@ -88,6 +88,7 @@ const app = {
     if (!quiet) { renderProps(); requestAnimationFrame(() => this.editor.ensureVisible(this.selPoint())); }
     else if (sel) refreshPropsValues();
     this.editor.draw();
+    if (this.mode === "3d" && this.viewer) this.viewer.showSel();
   },
   /** A plan point for the current selection. */
   selPoint() {
@@ -177,20 +178,36 @@ const app = {
     this.commit();
   },
   /** Drop a library thing onto the plan (at plan point p, or the middle of the view). */
+  /** The wall spot nearest plan point p that fits an opening this wide: { wall, pos } or null. */
+  openingSpotNear(p, width) {
+    const near = this.editor.openingSpot(p, width);
+    if (near) return near;
+    let best = null;
+    for (const w of this.project.walls) {
+      const L = G.wallLen(w);
+      if (L < width + 2) continue;
+      const n = G.nearestOnSeg(p, w.a, w.b);
+      if (!best || n.d < best.d) best = { d: n.d, wall: w, pos: Math.round(G.clamp(n.t * L, width / 2 + 1, L - width / 2 - 1)) };
+    }
+    return best;
+  },
+  /** Move a selected item / door / window to a spot worked out by the 2D or 3D view. */
+  moveTo(sel, g) {
+    const o = this.find(sel);
+    if (!o || !g) return false;
+    if (sel.kind === "item" && g.item) { o.x = g.item.x; o.y = g.item.y; o.rot = g.item.rot; }
+    else if (sel.kind === "opening" && g.opening && g.wall) { o.wall = g.wall.id; o.pos = g.opening.pos; }
+    else return false;
+    this.commit();
+    return true;
+  },
+  openLibrary: (on) => showLibrary(on),
+  libraryOpen: () => !$("#library").hidden,
   place(type, p) {
     const def = BY_TYPE[type], P = this.project;
     p = p || this.editor.centerPlan();
     if (def.opening) {
-      let spot = this.editor.openingSpot(p, def.w);
-      if (!spot) {                                    // nearest wall it fits in
-        let best = null;
-        for (const w of P.walls) {
-          if (G.wallLen(w) < def.w + 2) continue;
-          const n = G.nearestOnSeg(p, w.a, w.b);
-          if (!best || n.d < best.d) best = { d: n.d, wall: w, pos: G.clamp(n.t * G.wallLen(w), def.w / 2 + 1, G.wallLen(w) - def.w / 2 - 1) };
-        }
-        spot = best;
-      }
+      const spot = this.openingSpotNear(p, def.w);
       if (!spot) { toast("Draw some walls first — doors and windows go in walls."); return; }
       const o = { id: G.uid("o"), type, kind: def.opening, wall: spot.wall.id, pos: Math.round(spot.pos), width: def.w, height: def.h, sill: def.sill || 0, hinge: 1, side: 1 };
       P.openings.push(o);
@@ -371,7 +388,7 @@ function thumbFor(def, size = 64) {
 function renderLibrary() {
   const lib = $("#library");
   lib.innerHTML = `<div class="libhead"><div class="cats">${CATEGORIES.map((c) => `<button data-cat="${esc(c)}" class="${c === app.libCat ? "on" : ""}">${esc(c)}</button>`).join("")}</div><button class="x" data-close-lib aria-label="Close">✕</button></div>
-    <p class="hint">Tap to add, or drag onto the plan.</p><div class="grid"></div>`;
+    <p class="hint">${app.mode === "3d" ? "Tap to add it where you're looking, or press and hold to drag it into place." : "Tap to add, or press and hold to drag it onto the plan."}</p><div class="grid"></div>`;
   const grid = $(".grid", lib);
   for (const def of CATALOG.filter((d) => d.cat === app.libCat)) {
     const t = document.createElement("div");
@@ -386,47 +403,87 @@ function renderLibrary() {
   $("[data-close-lib]", lib).onclick = () => showLibrary(false);
 }
 function payloadFor(def) {
-  if (def.opening) return { opening: { kind: def.opening, width: def.w, height: def.h, sill: def.sill || 0, hinge: 1, side: 1 } };
+  if (def.opening) return { type: def.type, opening: { kind: def.opening, width: def.w, height: def.h, sill: def.sill || 0, hinge: 1, side: 1 } };
   return { item: makeItem(def.type, 0, 0, "ghost") };
 }
+/** The view things are dropped into: the 3D view when it's showing, else the plan. */
+const dropView = () => (app.mode === "3d" && app.viewer ? app.viewer : app.editor);
+function dropFromLibrary(def, g) {
+  if (!g) return false;
+  if (g.opening) {
+    if (!g.wall) { toast("Doors and windows go in a wall. Draw some walls first."); return false; }
+    const o = { id: G.uid("o"), type: def.type, ...g.opening, wall: g.wall.id };
+    app.project.openings.push(o); app.sel = { kind: "opening", id: o.id };
+  } else {
+    const it = { ...g.item, id: G.uid("i") };
+    app.project.items.push(it); app.sel = { kind: "item", id: it.id };
+  }
+  app.commit();
+  return true;
+}
+function addNow(def) {
+  if (app.mode === "3d" && app.viewer) { if (dropFromLibrary(def, app.viewer.spotAt(null, payloadFor(def)))) showLibrary(false); return; }
+  app.place(def.type); showLibrary(false);
+}
+/** Library tile: a swipe scrolls the list, a tap adds the item, press-and-hold (or a mouse drag) drags it into place. */
 function bindTileDrag(tile, def) {
   let st = null;
+  const reset = () => {
+    if (!st) return;
+    clearTimeout(st.pressT); clearTimeout(st.holdT);
+    tile.classList.remove("press", "lift"); $("#library").classList.remove("dragging");
+    st = null;
+  };
+  const lift = () => {
+    if (!st || st.drag) return;
+    st.drag = true;
+    tile.classList.add("press", "lift");
+    try { tile.setPointerCapture(st.id); } catch (e) { /* already released */ }
+    if (navigator.vibrate) navigator.vibrate(10);
+    $("#library").classList.add("dragging");
+  };
+  tile.addEventListener("contextmenu", (e) => e.preventDefault());
+  // once dragging, keep the browser from scrolling the list instead
+  tile.addEventListener("touchmove", (e) => { if (st && st.drag && e.cancelable) e.preventDefault(); }, { passive: false });
   tile.addEventListener("pointerdown", (e) => {
-    e.preventDefault(); tile.setPointerCapture(e.pointerId);
-    st = { x: e.clientX, y: e.clientY, drag: false, payload: payloadFor(def) };
+    if (st || (e.pointerType === "mouse" && e.button !== 0)) return;
+    st = { id: e.pointerId, x: e.clientX, y: e.clientY, drag: false, far: false, payload: payloadFor(def), touch: e.pointerType !== "mouse" };
+    if (st.touch) {
+      st.pressT = setTimeout(() => st && tile.classList.add("press"), 90);
+      st.holdT = setTimeout(lift, 380);
+    } else { e.preventDefault(); tile.classList.add("press"); }
   });
   tile.addEventListener("pointermove", (e) => {
-    if (!st) return;
-    if (!st.drag && Math.hypot(e.clientX - st.x, e.clientY - st.y) > 10) { st.drag = true; $("#library").classList.add("dragging"); }
-    if (st.drag) app.editor.ghostAt({ x: e.clientX, y: e.clientY }, st.payload);
-  });
-  const end = (e, cancel) => {
-    if (!st) return;
-    const was = st; st = null;
-    $("#library").classList.remove("dragging");
-    if (!was.drag) { if (!cancel) { app.place(def.type); showLibrary(false); } return; }
-    const g = app.editor.ghostAt({ x: e.clientX, y: e.clientY }, was.payload);
-    app.editor.clearGhost();
-    if (cancel || !g) return;
-    if (g.opening) {
-      if (!g.wall) return toast("Drop doors and windows on a wall.");
-      const o = { id: G.uid("o"), type: def.type, ...g.opening, wall: g.wall.id };
-      app.project.openings.push(o); app.sel = { kind: "opening", id: o.id };
-    } else {
-      const it = { ...g.item, id: G.uid("i") };
-      app.project.items.push(it); app.sel = { kind: "item", id: it.id };
+    if (!st || e.pointerId !== st.id) return;
+    const far = Math.hypot(e.clientX - st.x, e.clientY - st.y) > 10;
+    if (!st.drag) {
+      if (!far) return;
+      if (st.touch) { reset(); return; }          // a swipe: let the list scroll
+      lift();
     }
-    showLibrary(false);
-    app.commit();
-  };
-  tile.addEventListener("pointerup", (e) => end(e, false));
-  tile.addEventListener("pointercancel", (e) => end(e, true));
+    if (far) st.far = true;
+    if (st.far) dropView().ghostAt({ x: e.clientX, y: e.clientY }, st.payload);
+  });
+  tile.addEventListener("pointerup", (e) => {
+    if (!st || e.pointerId !== st.id) return;
+    const was = st; reset();
+    if (!was.far) { addNow(def); return; }       // a tap, or a hold without moving
+    const v = dropView(), g = v.ghostAt({ x: e.clientX, y: e.clientY }, was.payload);
+    v.clearGhost();
+    if (dropFromLibrary(def, g)) showLibrary(false);
+  });
+  tile.addEventListener("pointercancel", (e) => {
+    if (!st || e.pointerId !== st.id) return;
+    const was = st; reset();
+    if (was.drag) dropView().clearGhost();
+  });
 }
 function showLibrary(on) {
   const lib = $("#library");
   if (on) { renderLibrary(); app.select(null); }
   lib.hidden = !on;
   $("#tAdd").classList.toggle("on", on);
+  const b3 = document.querySelector("#view3d .v3add"); if (b3) b3.classList.toggle("on", on);
 }
 
 // ---------------------------------------------------------------- tools
@@ -456,9 +513,10 @@ async function setMode(m) {
   $("#view3d").hidden = m !== "3d";
   $("#sheet").hidden = m !== "sheet";
   $("#toolbar").hidden = m !== "2d";
+  document.body.classList.toggle("mode-3d", m === "3d");
   $("#wallbar").hidden = m !== "2d" || app.editor.tool !== "wall";
   $("#roombar").hidden = m !== "2d" || app.editor.tool !== "room";
-  if (m !== "2d") { $("#props").hidden = true; showLibrary(false); } else renderProps();
+  if (m !== "2d") { app.sel = null; $("#props").hidden = true; showLibrary(false); } else renderProps();
   if (m === "3d") {
     try {
       if (!app.viewer) { const mod = await import("./view3d.js"); app.viewer = new mod.Viewer($("#view3d"), app); }

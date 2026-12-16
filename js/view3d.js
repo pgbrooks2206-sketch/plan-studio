@@ -10,6 +10,8 @@ const IN = 0.0254;                 // inches → meters
 const EYE = 64 * IN;               // eye height when walking
 const BODY = 0.22;                 // walking "body" radius (m)
 const MAX_LIGHTS = 12;             // point lights (phones slow down with many)
+let ghostM = null;                 // see-through blue: where a door or window will cut the wall
+const ghostMat = () => ghostM || (ghostM = new THREE.MeshBasicMaterial({ color: 0x1d6fd8, transparent: true, opacity: 0.3, depthWrite: false }));
 const PASS = new Set(["door", "double", "pocket", "barn", "slider", "bifold", "cased"]);
 
 export class Viewer {
@@ -18,6 +20,8 @@ export class Viewer {
     this.mode = "orbit"; this.night = false; this.dirty = true;
     this.keys = new Set(); this.stick = { x: 0, y: 0 }; this.yaw = 0; this.pitch = 0;
     this.pos = new THREE.Vector3(); this.obst = []; this.points = [];
+    this.rc = new THREE.Raycaster(); this.pickables = []; this.itemGroups = new Map(); this.openingGroups = new Map();
+    this.ghost = null; this.moving = null; this.selBox = null;
 
     const r = this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
     r.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -31,6 +35,7 @@ export class Viewer {
         <button class="pill" data-v="shot" aria-label="Save a picture">📷</button>
       </div>
       <div class="joy" hidden><div class="knob"></div></div>
+      <button class="v3add" data-v="add" aria-label="Add things"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg><span>Add</span></button>
       <div class="v3hint" hidden></div>`;
     el.prepend(r.domElement);
 
@@ -68,7 +73,9 @@ export class Viewer {
       if (v === "orbit" || v === "walk") this.setMode(v);
       if (v === "light") { this.night = !this.night; b.textContent = this.night ? "☾ Night" : "☀︎ Day"; this.applyLighting(); }
       if (v === "shot") this.snapshot();
+      if (v === "add") this.app.openLibrary(!this.app.libraryOpen());
     });
+    this.bindEditing();
     // look around (walk mode): drag anywhere on the picture
     let look = null;
     cv.addEventListener("pointerdown", (e) => {
@@ -107,6 +114,180 @@ export class Viewer {
     });
     window.addEventListener("keyup", (e) => this.keys.delete(e.key.toLowerCase()));
     window.addEventListener("blur", () => this.keys.clear());
+  }
+
+  // ------------------------------------------------------------ adding, picking and moving things in 3D
+  bindEditing() {
+    const el = this.el, cv = this.renderer.domElement, ptrs = new Set();
+    el.addEventListener("pointerdown", (e) => {
+      if (e.target !== cv) return;
+      ptrs.add(e.pointerId);
+      if (ptrs.size > 1) { this.tap = null; return; }
+      this.tap = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() };
+      const s = this.app.sel;
+      if (!s || (s.kind !== "item" && s.kind !== "opening")) return;
+      const h = this.pick({ x: e.clientX, y: e.clientY });
+      if (!h || h.kind !== s.kind || h.id !== s.id) return;
+      // finger down on the selected thing: drag moves it (and the camera stays put)
+      e.stopPropagation();
+      cv.setPointerCapture(e.pointerId);
+      this.moving = { id: e.pointerId, sel: { ...s }, payload: this.payloadOf(s), moved: false, x: e.clientX, y: e.clientY };
+    }, true);
+    el.addEventListener("pointermove", (e) => {
+      const m = this.moving;
+      if (!m || e.pointerId !== m.id) return;
+      e.stopPropagation();
+      if (!m.moved && Math.hypot(e.clientX - m.x, e.clientY - m.y) < 6) return;
+      if (!m.moved) {
+        m.moved = true;
+        const obj = this.groupOf(m.sel); if (obj) obj.visible = false;
+        if (this.selBox) this.selBox.visible = false;
+      }
+      m.g = this.ghostAt({ x: e.clientX, y: e.clientY }, m.payload);
+    }, true);
+    const up = (e, cancel) => {
+      ptrs.delete(e.pointerId);
+      const m = this.moving;
+      if (m && e.pointerId === m.id) {
+        e.stopPropagation();
+        this.moving = null; this.tap = null;
+        this.clearGhost();
+        if (m.moved && !cancel && m.g && this.app.moveTo(m.sel, m.g)) return;
+        const obj = this.groupOf(m.sel); if (obj) obj.visible = true;
+        this.showSel();
+        return;
+      }
+      const t = this.tap; this.tap = null;
+      if (cancel || !t || t.id !== e.pointerId) return;
+      if (Math.hypot(e.clientX - t.x, e.clientY - t.y) > 8 || performance.now() - t.t > 500) return;
+      const h = this.pick({ x: e.clientX, y: e.clientY });
+      this.app.select(h);
+      if (h && !this.toldMove) { this.toldMove = true; this.hint("Drag it to move it. The panel below turns, resizes or deletes it."); }
+    };
+    el.addEventListener("pointerup", (e) => up(e, false), true);
+    el.addEventListener("pointercancel", (e) => up(e, true), true);
+  }
+
+  ndc(pt) {
+    const r = this.renderer.domElement.getBoundingClientRect();
+    return new THREE.Vector2((pt.x - r.left) / r.width * 2 - 1, -(pt.y - r.top) / r.height * 2 + 1);
+  }
+  /** What a screen point (or, with none, the middle of the view) is aimed at: the thing it would be placed on. */
+  spotAt(pt, payload) {
+    const P = this.app.project;
+    this.rc.setFromCamera(pt ? this.ndc(pt) : new THREE.Vector2(0, this.mode === "walk" ? -0.12 : 0), this.camera);
+    const h = this.rc.intersectObjects(this.pickables, false)[0];
+    let p, wall = null;
+    if (h) {
+      p = { x: h.point.x / IN, y: h.point.z / IN };
+      if (h.object.userData.wall) wall = P.walls.find((w) => w.id === h.object.userData.wall) || null;
+    } else {
+      const ray = this.rc.ray, t = this.mode === "walk" ? this.pos : this.controls.target;
+      p = ray.direction.y < -1e-3
+        ? { x: (ray.origin.x - ray.direction.x * ray.origin.y / ray.direction.y) / IN, y: (ray.origin.z - ray.direction.z * ray.origin.y / ray.direction.y) / IN }
+        : { x: t.x / IN, y: t.z / IN };
+    }
+    if (payload.opening) {
+      const width = payload.opening.width;
+      let spot = null;
+      if (wall && G.wallLen(wall) >= width + 2) {
+        const L = G.wallLen(wall), n = G.nearestOnSeg(p, wall.a, wall.b);
+        spot = { wall, pos: Math.round(G.clamp(n.t * L, width / 2 + 1, L - width / 2 - 1)) };
+      } else spot = this.app.openingSpotNear(p, width);
+      return { opening: { ...payload.opening, pos: spot ? spot.pos : 0 }, wall: spot ? spot.wall : null, p };
+    }
+    const it = { ...payload.item };
+    if (wall) {        // aimed at a wall: stand it against the wall's room side (or this side), facing out from it
+      const d = G.wallDir(wall), s = G.clamp(G.dot(G.sub(p, wall.a), d), 0, G.wallLen(wall));
+      const base = G.add(wall.a, G.mul(d, s)), off = wall.thickness / 2 + (it.d || 12) / 2 + 0.5, cam = this.camera.position;
+      const rooms = this.app.analysis().rooms, inRoom = (q) => rooms.some((r) => G.pointInPoly(q, r.inner));
+      let n = G.perp(d);
+      const plus = inRoom(G.add(base, G.mul(n, off))), minus = inRoom(G.sub(base, G.mul(n, off)));
+      const camSide = G.dot(n, { x: cam.x / IN - base.x, y: cam.z / IN - base.y }) >= 0;
+      if (plus === minus ? !camSide : minus) n = G.mul(n, -1);
+      p = G.add(base, G.mul(n, off));
+      it.rot = Math.round(Math.atan2(-n.x, n.y) * 180 / Math.PI * 100) / 100;
+      it.rot = ((it.rot % 360) + 360) % 360;
+    }
+    it.x = Math.round(p.x); it.y = Math.round(p.y);
+    this.app.editor.snapItem(it);
+    return { item: it };
+  }
+  /** Live preview while dragging something in: the real model, following the finger. */
+  ghostAt(pt, payload) {
+    const r = this.renderer.domElement.getBoundingClientRect();
+    if (pt.x < r.left || pt.x > r.right || pt.y < r.top || pt.y > r.bottom) { this.clearGhost(); return null; }
+    const g = this.spotAt(pt, payload), P = this.app.project, H = P.settings.wallHeight;
+    if (g.item) {
+      if (!this.ghost || this.ghost.src !== payload) {
+        this.clearGhost();
+        const { group } = buildItem(g.item, { H });
+        group.scale.setScalar(IN);
+        this.ghost = { src: payload, obj: group }; this.scene.add(group);
+      }
+      const def = BY_TYPE[g.item.type] || {}, y = def.mount === "wall" ? g.item.elev : def.mount === "ceiling" ? H : 0;
+      this.ghost.obj.position.set(g.item.x * IN, y * IN, g.item.y * IN);
+      this.ghost.obj.rotation.y = -g.item.rot * Math.PI / 180;
+    } else {
+      const w = g.wall, key = w ? w.id : "";
+      if (!this.ghost || this.ghost.src !== payload || this.ghost.key !== key) {
+        this.clearGhost();
+        const grp = new THREE.Group();
+        if (w) {
+          const o = { ...g.opening, type: payload.type };
+          const m = buildOpening(o, w.thickness, w.height || H, !!(BY_TYPE[o.type] && BY_TYPE[o.type].ext));
+          m.scale.setScalar(IN); grp.add(m);
+          const hole = new THREE.Mesh(unitBox, ghostMat());
+          hole.scale.set(o.width * IN, o.height * IN, (w.thickness + 1.5) * IN);
+          hole.position.y = ((o.kind === "window" ? o.sill : 0) + o.height / 2) * IN;
+          grp.add(hole);
+        }
+        this.ghost = { src: payload, key, obj: grp }; this.scene.add(grp);
+      }
+      if (w) {
+        const d = G.wallDir(w), c = G.add(w.a, G.mul(d, g.opening.pos));
+        this.ghost.obj.position.set(c.x * IN, 0, c.y * IN);
+        this.ghost.obj.rotation.y = -Math.atan2(d.y, d.x);
+      }
+    }
+    this.dirty = true;
+    return g;
+  }
+  clearGhost() {
+    if (!this.ghost) return;
+    this.scene.remove(this.ghost.obj);
+    this.ghost.obj.traverse((o) => { if (o.isMesh && o.userData.own) o.geometry.dispose(); });
+    this.ghost = null; this.dirty = true;
+  }
+  payloadOf(s) {
+    const o = this.app.find(s);
+    if (s.kind === "item") return { item: { ...o } };
+    return { type: o.type, opening: { kind: o.kind, width: o.width, height: o.height, sill: o.sill || 0, hinge: o.hinge || 1, side: o.side || 1 } };
+  }
+  groupOf(s) { return !s ? null : s.kind === "item" ? this.itemGroups.get(s.id) : s.kind === "opening" ? this.openingGroups.get(s.id) : null; }
+  /** Which item or door/window is under a screen point (walls in front hide what's behind them). */
+  pick(pt) {
+    this.rc.setFromCamera(this.ndc(pt), this.camera);
+    const things = [...this.itemGroups.values(), ...this.openingGroups.values()].filter((g) => g.visible);
+    const hits = this.rc.intersectObjects([...things, ...this.pickables.filter((o) => o.userData.wall)], true);
+    for (const h of hits) {
+      let o = h.object;
+      while (o && !o.userData.item && !o.userData.opening && !o.userData.wall) o = o.parent;
+      if (!o || o.userData.wall) return null;
+      return o.userData.item ? { kind: "item", id: o.userData.item } : { kind: "opening", id: o.userData.opening };
+    }
+    return null;
+  }
+  /** Outline the selected thing. */
+  showSel() {
+    if (this.selBox) { this.scene.remove(this.selBox); this.selBox.geometry.dispose(); this.selBox = null; }
+    const obj = this.groupOf(this.app.sel);
+    if (obj && obj.visible) {
+      this.selBox = new THREE.BoxHelper(obj, 0x1d6fd8);
+      this.selBox.material.depthTest = false; this.selBox.material.transparent = true; this.selBox.renderOrder = 10;
+      this.scene.add(this.selBox);
+    }
+    this.dirty = true;
   }
 
   hint(text, ms = 4500) {
@@ -178,6 +359,7 @@ export class Viewer {
   }
   hide() {
     this.visible = false;
+    this.clearGhost(); this.moving = null;
     this.renderer.setAnimationLoop(null);
     this.keys.clear();
   }
@@ -197,7 +379,7 @@ export class Viewer {
       else if (o.isMesh && o.userData.own) o.geometry.dispose();
     });
     this.world.clear();
-    this.points = [];
+    this.points = []; this.pickables = []; this.itemGroups.clear(); this.openingGroups.clear();
   }
 
   rebuild(force = false) {
@@ -222,7 +404,8 @@ export class Viewer {
       const piece = (s0, s1, y0, y1) => {
         if (s1 - s0 < 0.05 || y1 - y0 < 0.05) return;
         const c = G.add(w.a, G.mul(d, (s0 + s1) / 2));
-        box(s1 - s0, y1 - y0, w.thickness, y1 >= Hw - 0.01 ? capMats : wm, c.x, (y0 + y1) / 2, c.y, ang);
+        const m = box(s1 - s0, y1 - y0, w.thickness, y1 >= Hw - 0.01 ? capMats : wm, c.x, (y0 + y1) / 2, c.y, ang);
+        m.userData.wall = w.id; this.pickables.push(m);
       };
       for (const s of G.wallSolids(w, P.openings, A.ext)) piece(s.s0, s.s1, 0, Hw);
       for (const c of G.wallCuts(w, P.openings)) {
@@ -234,6 +417,7 @@ export class Viewer {
         const g = buildOpening(o, w.thickness, Hw, !!(BY_TYPE[o.type] && BY_TYPE[o.type].ext));
         const p = G.add(w.a, G.mul(d, o.pos));
         g.scale.setScalar(IN); g.position.set(p.x * IN, 0, p.y * IN); g.rotation.y = ang;
+        g.userData.opening = o.id; this.openingGroups.set(o.id, g);
         W.add(g);
       }
     }
@@ -243,6 +427,7 @@ export class Viewer {
       const fl = new THREE.ShapeGeometry(new THREE.Shape(r.inner.map((p) => new THREE.Vector2(p.x * IN, -p.y * IN))));
       fl.rotateX(-Math.PI / 2);
       const f = new THREE.Mesh(fl, floorMaterial(r.meta.floor)); f.position.y = 0.002; f.receiveShadow = true; f.userData.own = true; W.add(f);
+      this.pickables.push(f);
       const cg = new THREE.ShapeGeometry(new THREE.Shape(r.inner.map((p) => new THREE.Vector2(p.x * IN, p.y * IN))));
       cg.rotateX(Math.PI / 2);
       const ce = new THREE.Mesh(cg, M.ceiling()); ce.position.y = H * IN; ce.userData.own = true; ce.castShadow = true; this.ceilings.add(ce);
@@ -277,6 +462,7 @@ export class Viewer {
       group.position.set(it.x * IN, y * IN, it.y * IN);
       group.rotation.y = -it.rot * Math.PI / 180;
       group.updateMatrix();
+      group.userData.item = it.id; this.itemGroups.set(it.id, group);
       W.add(group);
       for (const l of ls) lights.push({ pos: new THREE.Vector3(l.x, l.y, l.z).applyMatrix4(group.matrix), i: l.i });
     }
@@ -298,6 +484,7 @@ export class Viewer {
     const bb = this.bounds(P);
     const gr = new THREE.Mesh(new THREE.PlaneGeometry(bb.r * 8 + 40, bb.r * 8 + 40), M.ground());
     gr.rotation.x = -Math.PI / 2; gr.position.set(bb.cx, -0.004, bb.cz); gr.receiveShadow = true; gr.userData.own = true; W.add(gr);
+    this.pickables.push(gr);
     // sun + shadows sized to the plan
     const sh = this.sun.shadow.camera, R = bb.r + 1.5;
     this.sun.position.set(bb.cx - R * 0.9, R * 2.2, bb.cz + R * 1.3);
@@ -317,6 +504,7 @@ export class Viewer {
     this.applyLighting();
     // first time for this plan: frame it
     if (this.framedFor !== P.id) { this.framedFor = P.id; this.frame(bb); if (this.mode === "walk") this.startWalk(); }
+    this.showSel();
     this.dirty = true;
   }
 
