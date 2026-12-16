@@ -1,5 +1,5 @@
 // Offline support: the whole app is cached on the phone. Only this site's own files are ever fetched.
-const VERSION = "2026-12-17a";
+const VERSION = "2026-12-17b";
 const CACHE = "planstudio-" + VERSION;
 const FILES = [
   "./", "index.html", "manifest.webmanifest", "css/style.css",

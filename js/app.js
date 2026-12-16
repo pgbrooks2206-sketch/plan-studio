@@ -578,6 +578,8 @@ function cleanInfo(i) {
   return { client: s(i.client, 120), address: s(i.address, 160), job: s(i.job, 120), brand: s(i.brand, 40) };
 }
 window.PlanStudioEmbed = {
+  /** Save right now (the app calls this when it goes to the background). */
+  flush() { clearTimeout(app.saveT); if (app.project) persist(app.project); return true; },
   /** Open a saved plan (JSON text or object); `info` = { job, client, address } for the title block. */
   open(json, info) {
     const raw = typeof json === "string" ? JSON.parse(json) : json;
