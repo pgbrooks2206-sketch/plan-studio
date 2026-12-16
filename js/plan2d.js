@@ -224,6 +224,7 @@ export function drawPlan(ctx, P, A, k, opts = {}) {
     const lines = [r.name.toUpperCase(), `${Math.round(G.sqft(r.area))} sq ft`];
     const e = G.innerEdges(r);
     if (e.length === 4) lines.push(`${G.fmt(Math.max(e[0].len, e[1].len), 2)} × ${G.fmt(Math.min(e[0].len, e[1].len), 2)}`);
+    if (r.meta.note) lines.push(r.meta.note);
     label(ctx, k, lines.join("\n"), r.meta, { px: print ? 10 : 12, color: st.text, bg: print ? "rgba(255,255,255,0.9)" : "rgba(255,255,255,0.75)", weight: 700 });
   }
   // the selected wall's ends

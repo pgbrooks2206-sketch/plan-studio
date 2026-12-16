@@ -104,8 +104,13 @@ export class Sheet {
     // title block
     const tx = tbX + 0.15, tR = paper.w - M - 0.15, tWid = tR - tx;
     let y = M + 0.3;
-    T("PLAN STUDIO", tx, y, 0.075, { color: "#666" }); y += 0.32;
+    const info = P0.info || {};
+    T((info.brand || "PLAN STUDIO").toUpperCase(), tx, y, 0.075, { color: "#666" }); y += 0.32;
     for (const line of wrap(ctx, (P0.name || "Plan").toUpperCase(), tWid, 0.2 * dpi, 700)) { T(line, tx, y, 0.2, { bold: true }); y += 0.25; }
+    for (const [k, v] of [["", info.job], ["Client: ", info.client], ["", info.address]]) {
+      if (!v) continue;
+      for (const line of wrap(ctx, k + v, tWid, 0.095 * dpi, 400)) { T(line, tx, y, 0.095); y += 0.14; }
+    }
     T(new Date().toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" }), tx, y, 0.09); y += 0.12;
     const hr = () => { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.lineWidth = 0.012 * dpi; ctx.strokeStyle = "#111"; ctx.beginPath(); ctx.moveTo(tbX * dpi, y * dpi); ctx.lineTo((paper.w - M) * dpi, y * dpi); ctx.stroke(); };
     hr(); y += 0.25;
@@ -131,6 +136,8 @@ export class Sheet {
     const total = A.rooms.reduce((s, r) => s + G.sqft(r.area), 0);
     const foot = A.outer.reduce((s, o) => s + Math.abs(G.polyArea(o.outline)) / 144, 0);
     section("ROOMS", rooms.length ? [...rooms, ["Total (inside)", "", `${Math.round(total)} sf`], ...(foot ? [["Footprint (outside)", "", `${Math.round(foot)} sf`]] : [])] : [], [[0], [0.42], [1, "right"]]);
+    const ceilings = A.rooms.filter((r) => r.meta.note).map((r) => [r.name, r.meta.note]);
+    section("CEILINGS", ceilings, [[0], [1, "right"]]);
     section("DOORS", tags.doors.map(({ o, tag }) => [tag, KIND_NAME[o.kind] || "Door", `${G.fmtShort(o.width)} × ${G.fmtShort(o.height)}`]), [[0], [0.16], [1, "right"]]);
     section("WINDOWS", tags.windows.map(({ o, tag }) => [tag, `Sill ${G.fmtShort(o.sill)}`, `${G.fmtShort(o.width)} × ${G.fmtShort(o.height)}`]), [[0], [0.16], [1, "right"]]);
     const counts = new Map();
@@ -143,7 +150,9 @@ export class Sheet {
     section("FIXTURES & EQUIPMENT", [...counts].sort((a, b) => a[0].localeCompare(b[0])).map(([n, c]) => [n, `× ${c}`]), [[0], [1, "right"]]);
     // notes + sheet number
     y = bottom; hr(); y += 0.2;
-    for (const n of ["Dimensions are to finished wall faces inside rooms,", "and to outside face of walls outside.", "Verify all dimensions in the field."]) { T(n, tx, y, fs * 0.9, { color: "#333" }); y += lh * 0.95; }
+    const nts = ["Dimensions are to finished wall faces inside rooms,", "and to outside face of walls outside.", "Verify all dimensions in the field."];
+    if (P0.source && P0.source.kind === "scan") nts.unshift("Walls, doors and windows measured by LiDAR scan.");
+    for (const n of nts) { T(n, tx, y, fs * 0.9, { color: "#333" }); y += lh * 0.95; }
     y = paper.h - M - 0.2;
     T("SHEET", tx, y - 0.18, 0.07, { color: "#666" }); T("A-1", tx, y + 0.02, 0.22, { bold: true });
     T(scaleName.startsWith("Not") ? "" : scaleName, tR, y, 0.085, { align: "right" });

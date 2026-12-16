@@ -1,4 +1,5 @@
 // Plan Studio: the app shell (projects, tools, library, properties, undo, saving).
+import { fromBuilding } from "./fromscan.js";
 import * as G from "./geom.js";
 import { CATALOG, BY_TYPE, CATEGORIES, makeItem, drawSymbol, FINISHES, TOPS, FABRICS, FLOORS, WALL_COLORS } from "./catalog.js";
 import { PlanEditor, analyze, drawOpening } from "./plan2d.js";
@@ -9,6 +10,14 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const APPLIANCE = [{ id: "steel", name: "Stainless", c: "#c9ccce" }, { id: "white", name: "White", c: "#f4f4f2" }, { id: "black", name: "Black", c: "#262626" }];
 const THICK = [[3.5, '3½" (2×4 framing only)'], [4.5, '4½" interior (2×4 + drywall)'], [6.5, '6½" exterior (2×6 + drywall)'], [8, '8" block'], [12, '12" foundation']];
+
+// ---------------------------------------------------------------- inside the JobScan Studio app (iOS)
+// The app shows this page in a web view and talks to it through `window.webkit.messageHandlers.planstudio`:
+// it opens a plan (or a scan to turn into one), and gets every save, picture/PDF to share, and "close".
+const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.planstudio;
+export const EMBED = !!bridge;
+function post(msg) { try { bridge.postMessage(msg); } catch (e) { console.error(e); } }
+const persist = (p) => (EMBED ? Promise.resolve(post({ type: "save", json: JSON.stringify(p) })) : store.put(p));
 
 export function newProject(name = "New plan") {
   return {
@@ -57,7 +66,7 @@ const app = {
   save() {
     clearTimeout(this.saveT);
     this.saveT = setTimeout(async () => {
-      try { await store.put({ ...this.project, thumb: this.editor.thumbnail() }); }
+      try { await persist(EMBED ? this.project : { ...this.project, thumb: this.editor.thumbnail() }); }
       catch (e) { toast("Couldn't save on this device: " + e.message, 5000); }
     }, 500);
   },
@@ -249,6 +258,11 @@ function swatches(name, list, cur) {
 
 /** Share a file (iPhone: share sheet with Save to Files; computer: download). */
 export async function shareFile(blob, name) {
+  if (EMBED) {                                   // the app shows the iPad share sheet (Files, AirDrop, Print…)
+    const data = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.onerror = rej; r.readAsDataURL(blob); });
+    post({ type: "share", name, mime: blob.type || "application/octet-stream", data });
+    return;
+  }
   const file = new File([blob], name, { type: blob.type });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === "AbortError") return; }
@@ -544,9 +558,50 @@ async function openProject(p) {
   setTool("select");
   app.editor.resize(); app.editor.fit();
   renderProps(); updateUndo();
-  localStorage.setItem("ps-last", p.id);
+  if (!EMBED) localStorage.setItem("ps-last", p.id);
 }
+
+/** A new plan from a JobScan scan (StructureKit Building JSON). */
+export function projectFromScan(b, level = 0, name, info) {
+  const conv = fromBuilding(b, level);
+  const lv = conv.source.levels > 1 ? ` – Level ${level + 1}` : "";
+  const p = newProject(((name || "Scanned plan") + lv).slice(0, 60));
+  p.walls = conv.walls; p.openings = conv.openings; p.rooms = conv.rooms; p.items = [];
+  p.settings = { ...p.settings, ...conv.settings };
+  p.source = conv.source;
+  if (info) p.info = cleanInfo(info);
+  return p;
+}
+const isScan = (raw) => raw && Array.isArray(raw.levels) && "alignAngle" in raw;
+function cleanInfo(i) {
+  const s = (x, n) => (typeof x === "string" ? x : "").slice(0, n);
+  return { client: s(i.client, 120), address: s(i.address, 160), job: s(i.job, 120), brand: s(i.brand, 40) };
+}
+window.PlanStudioEmbed = {
+  /** Open a saved plan (JSON text or object); `info` = { job, client, address } for the title block. */
+  open(json, info) {
+    const raw = typeof json === "string" ? JSON.parse(json) : json;
+    const p = cleanProject(raw);
+    if (raw.id && typeof raw.id === "string") p.id = raw.id.slice(0, 40);
+    if (info) p.info = cleanInfo(info);
+    return openProject(p);
+  },
+  /** Turn a scan into a plan, open it and save it. */
+  openScan(json, level = 0, name, info) {
+    const b = typeof json === "string" ? JSON.parse(json) : json;
+    const p = projectFromScan(b, level, name, info);
+    persist(p);
+    return openProject(p);
+  },
+};
 async function goHome() {
+  if (EMBED) {
+    clearTimeout(app.saveT);
+    if (app.project) await persist(app.project);
+    if (app.viewer) app.viewer.hide();
+    post({ type: "close" });
+    return;
+  }
   if (app.project) { clearTimeout(app.saveT); await store.put({ ...app.project, thumb: app.editor.thumbnail() }); }
   if (app.viewer) app.viewer.hide();
   app.project = null;
@@ -627,7 +682,13 @@ function cleanProject(p) {
     return it;
   });
   out.rooms = (Array.isArray(p.rooms) ? p.rooms : []).filter((r) => r && Number.isFinite(r.x) && Number.isFinite(r.y))
-    .map((r) => ({ id: id(r.id, "r"), x: r.x, y: r.y, name: str(r.name, 40), floor: pick(FLOORS, r.floor, out.settings.floor) }));
+    .map((r) => ({ id: id(r.id, "r"), x: r.x, y: r.y, name: str(r.name, 40), floor: pick(FLOORS, r.floor, out.settings.floor), ...(r.note ? { note: str(r.note, 60) } : {}) }));
+  if (p.info && typeof p.info === "object") out.info = cleanInfo(p.info);
+  if (p.source && typeof p.source === "object" && p.source.kind === "scan") {
+    const s = p.source;
+    out.source = { kind: "scan", engine: str(s.engine, 20), level: num(s.level, 1), levels: num(s.levels, 1), stage: str(s.stage, 20),
+      notes: (Array.isArray(s.notes) ? s.notes : []).slice(0, 12).map((n) => str(n, 240)) };
+  }
   return out;
 }
 async function importPlan(file) {
@@ -635,6 +696,12 @@ async function importPlan(file) {
     if (file.size > 20e6) throw new Error("That file is too big to be a plan backup.");
     let raw;
     try { raw = JSON.parse(await file.text()); } catch (e) { throw new Error("This isn't a Plan Studio backup file."); }
+    if (isScan(raw)) {
+      const n = raw.levels.length;
+      for (let i = 0; i < n; i++) await store.put(projectFromScan(raw, i, file.name.replace(/\.json$/i, "").replace(/[^\w\- ]+/g, " ").trim() || "Scanned plan"));
+      toast(n > 1 ? `Made ${n} plans from the scan (one per level)` : "Made a plan from the scan"); renderHome();
+      return;
+    }
     if (!raw || !Array.isArray(raw.walls)) throw new Error("This isn't a Plan Studio backup file.");
     const p = cleanProject(raw);
     await store.put(p);
@@ -793,6 +860,13 @@ function init() {
     else if (e.key === "Escape") { if (app.editor.chain) { app.editor.endChain(); updateWallbar(); } else app.select(null); }
     else if (e.key.toLowerCase() === "r" && app.sel && app.sel.kind === "item") { const it = app.find(app.sel); it.rot = (it.rot + 90) % 360; app.commit(); }
   });
+  if (EMBED) {
+    document.body.classList.add("embed");
+    $("#home").hidden = true;
+    window.addEventListener("pagehide", () => { if (app.project) persist(app.project); });
+    post({ type: "ready" });
+    return;
+  }
   window.addEventListener("pagehide", () => { if (app.project) store.put({ ...app.project, thumb: app.editor.thumbnail() }); });
   store.persist();
   const last = localStorage.getItem("ps-last");
