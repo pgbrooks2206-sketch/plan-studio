@@ -1,9 +1,9 @@
 // Offline support: the whole app is cached on the phone. Only this site's own files are ever fetched.
-const VERSION = "2026-12-17b";
+const VERSION = "2026-12-17c";
 const CACHE = "planstudio-" + VERSION;
 const FILES = [
   "./", "index.html", "manifest.webmanifest", "css/style.css",
-  "js/app.js", "js/geom.js", "js/fromscan.js", "js/catalog.js", "js/plan2d.js", "js/store.js", "js/view3d.js", "js/models3d.js", "js/sheet.js",
+  "js/app.js", "js/geom.js", "js/fromscan.js", "js/resize.js", "js/catalog.js", "js/plan2d.js", "js/store.js", "js/view3d.js", "js/models3d.js", "js/sheet.js",
   "vendor/three.module.js", "vendor/three.core.js", "vendor/OrbitControls.js", "vendor/RoomEnvironment.js", "vendor/RoundedBoxGeometry.js",
   "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png", "icons/apple-touch-icon.png",
 ];

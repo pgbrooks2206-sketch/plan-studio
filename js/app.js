@@ -4,6 +4,7 @@ import * as G from "./geom.js";
 import { CATALOG, BY_TYPE, CATEGORIES, makeItem, drawSymbol, FINISHES, TOPS, FABRICS, FLOORS, WALL_COLORS } from "./catalog.js";
 import { PlanEditor, analyze, drawOpening } from "./plan2d.js";
 import * as store from "./store.js";
+import * as RZ from "./resize.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -93,7 +94,19 @@ const app = {
     return null;
   },
   select(sel, quiet = false) {
-    this.sel = sel && this.find(sel) ? sel : null;
+    const prev = this.sel;
+    this.sel = sel && this.find(sel) ? { ...sel } : null;
+    const s = this.sel;
+    if (s) {                                     // walls and rooms: the side that was tapped is the side that moves
+      const same = prev && prev.kind === s.kind && prev.id === s.id;
+      if (s.kind === "wall") s.end = s.at ? RZ.wallEndAt(this.find(s), s.at) : s.end || (same && prev.end) || "b";
+      if (s.kind === "room") {
+        const r = s.at && this.analysis().rooms.find((x) => x.meta.id === s.id), sd = r ? RZ.roomSidesAt(r, s.at) : null;
+        s.sx = sd ? sd.sx : s.sx || (same && prev.sx) || 1;
+        s.sy = sd ? sd.sy : s.sy || (same && prev.sy) || 1;
+      }
+      delete s.at;
+    }
     if (!quiet) { renderProps(); requestAnimationFrame(() => this.editor.ensureVisible(this.selPoint())); }
     else if (sel) refreshPropsValues();
     this.editor.draw();
@@ -130,34 +143,31 @@ const app = {
     this.commit();
   },
   /** A rectangle of walls from centerline corner a to corner b. */
-  addRoomRect(a, b) {
+  addRoomRect(a, b, { select = false } = {}) {
     const x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x), y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y);
     const c = [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
     const past = this.past.length;
     for (let i = 0; i < 4; i++) this.addWall(c[i], c[(i + 1) % 4]);
     // one undo step for the whole room
     this.past.splice(past + 1);
-  },
-  /** Change a wall's length; if both ends are tied in, push the far wall out with it (rooms stay square). */
-  setWallLength(w, L) {
-    const P = this.project, cur = G.wallLen(w), delta = L - cur;
-    if (Math.abs(delta) < 1 / 16 || L < 2) return;
-    const d = G.wallDir(w), mv = G.mul(d, delta);
-    const at = (p) => P.walls.flatMap((o) => o === w ? [] : ["a", "b"].filter((e) => G.dist(o[e], p) < G.TOL).map((e) => ({ o, e })));
-    const atA = at(w.a), atB = at(w.b);
-    if (!atB.length) { w.b = G.add(w.b, mv); }
-    else if (!atA.length) { w.a = G.sub(w.a, mv); }
-    else {
-      w.b = G.add(w.b, mv);
-      for (const { o, e } of atB) {
-        if (Math.abs(G.dot(G.wallDir(o), d)) < 0.3) {
-          const oe = e === "a" ? "b" : "a", old = { ...o[oe] };
-          o[e] = G.add(o[e], mv); o[oe] = G.add(o[oe], mv);
-          for (const x of P.walls) if (x !== o && x !== w) for (const xe of ["a", "b"]) if (G.dist(x[xe], old) < G.TOL) x[xe] = G.add(x[xe], mv);
-        } else o[e] = G.add(o[e], mv);
-      }
+    if (select) {                                // show its size right away so it can be slid / typed exact
+      setTool("select");
+      const mid = { x: (x0 + x1) / 2, y: (y0 + y1) / 2 }, r = this.analysis().rooms.find((x) => G.pointInPoly(mid, x.inner));
+      if (r) this.select({ kind: "room", id: r.meta.id });
     }
-    this.commit();
+  },
+  /** Change a wall's length by moving the end that was tapped; the other end stays put. */
+  setWallLength(w, L, end = "b") { if (RZ.resizeWall(this.project, w.id, L, end)) this.commit(); },
+  /** Change a room's inside width (axis "x") or length ("y") by moving the side that was tapped (sign ±1). */
+  setRoomSize(id, axis, sign, size) {
+    const r = this.analysis().rooms.find((x) => x.meta.id === id);
+    if (r && RZ.resizeRoom(this.project, r, axis, sign, size)) this.commit();
+  },
+  /** Fold the latest change into the last undo step (fine-tuning the wall being drawn). */
+  amend() {
+    this.tidy(); this.project.updated = Date.now();
+    this.cur = JSON.stringify(this.project); this.future = [];
+    this.wallsChanged(); this.refresh(); this.save();
   },
   deleteSel() {
     const P = this.project, s = this.sel;
@@ -251,6 +261,42 @@ function closeModal() { $("#modal").hidden = true; $("#modal").innerHTML = ""; }
 function ftin(name, inches, label) {
   return `<label class="ftin"><span>${esc(label)}</span><span class="pair"><input data-ft="${name}" inputmode="numeric" value="${G.ftPart(inches)}" aria-label="${esc(label)} feet"><i>ft</i><input data-in="${name}" inputmode="decimal" value="${G.inPart(inches)}" aria-label="${esc(label)} inches"><i>in</i></span></label>`;
 }
+const SIDE = { left: ["◀ Left", ""], right: ["Right", " ▶"], top: ["▲ Top", ""], bottom: ["Bottom", " ▼"] };
+/** A size: feet/inches + "which side moves" switch on one line, then −¼″ / slide / +¼″. */
+function sizeRows(name, inches, label, key, opts, cur, what) {
+  return `<div class="row szrow">${ftin(name, inches, label)}<div class="seg mv" data-mv="${key}" aria-label="Which ${what} moves">${opts.map(([v, n]) => `<button type="button" data-v="${v}" class="${v === cur ? "on" : ""}">${SIDE[n][0]}${what === "end" ? " end" : ""}${SIDE[n][1]}</button>`).join("")}</div></div>
+    <div class="row adjrow"><div class="adj" data-adj="${name}"><button type="button" data-step="-1" aria-label="Shorter by a quarter inch">−¼″</button><div class="scrub" data-scrub="${name}" role="slider" aria-label="Slide to change by quarter inches">◀ slide ▶</div><button type="button" data-step="1" aria-label="Longer by a quarter inch">+¼″</button></div></div>`;
+}
+/** −¼″ / +¼″ buttons and the slide strip: `current()` reads the size, `apply(v)` changes the plan (no undo step),
+ *  `done()` keeps the change (default: one undo step). While sliding, every 8 px is ¼″. */
+function bindAdjust(root, name, current, apply, done = () => app.commit()) {
+  const el = $(`[data-adj="${name}"]`, root);
+  if (!el) return;
+  const show = () => { const v = current(), f = $(`[data-ft="${name}"]`, root), i = $(`[data-in="${name}"]`, root); if (f && i) { f.value = G.ftPart(v); i.value = G.inPart(v); } };
+  $$("[data-step]", el).forEach((b) => b.onclick = () => { if (apply(RZ.q(current()) + +b.dataset.step * RZ.STEP)) done(); });
+  const sc = $(".scrub", el);
+  sc.onpointerdown = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    sc.setPointerCapture(e.pointerId); sc.classList.add("on");
+    const base = JSON.stringify(app.project), v0 = RZ.q(current()), x0 = e.clientX;
+    let n = 0;
+    sc.onpointermove = (ev) => {
+      const k = Math.round((ev.clientX - x0) / 8);
+      if (k === n) return;
+      n = k;
+      app.project = JSON.parse(base);
+      apply(v0 + n * RZ.STEP);
+      app.wallsChanged(); app.editor.draw(); show();
+      sc.textContent = (n > 0 ? "+" : n < 0 ? "−" : "") + G.fmt(Math.abs(n * RZ.STEP), 4);
+      if (app.mode === "3d" && app.viewer) app.viewer.rebuild();
+    };
+    sc.onpointerup = sc.onpointercancel = () => {
+      sc.onpointermove = sc.onpointerup = sc.onpointercancel = null;
+      sc.classList.remove("on"); sc.textContent = "◀ slide ▶";
+      if (n) done();
+    };
+  };
+}
 const readFtIn = (root, name) => G.parseFtIn($(`[data-ft="${name}"]`, root).value, $(`[data-in="${name}"]`, root).value);
 function swatches(name, list, cur) {
   return `<div class="sw" data-sw="${name}">${list.map((f) => `<button type="button" class="${f.id === cur ? "on" : ""}" data-v="${f.id}" title="${esc(f.name)}" style="background:${f.c}"></button>`).join("")}</div>`;
@@ -281,7 +327,7 @@ function renderProps() {
   if (s.kind === "wall") {
     const L = G.wallLen(obj);
     h = `<div class="ph"><b>Wall</b><span class="muted">${G.fmt(L)} long</span></div>
-      <div class="row">${ftin("len", L, "Length (wall center)")}</div>
+      ${sizeRows("len", L, "Length (wall center)", "end", [["a", RZ.endName(obj, "a")], ["b", RZ.endName(obj, "b")]], s.end || "b", "end")}
       <div class="row"><label>Thickness<select data-k="thickness">${THICK.map(([t, n]) => `<option value="${t}" ${Math.abs(t - obj.thickness) < 0.01 ? "selected" : ""}>${n}</option>`).join("")}${THICK.some(([t]) => Math.abs(t - obj.thickness) < 0.01) ? "" : `<option selected value="${obj.thickness}">${G.fmt(obj.thickness)}</option>`}</select></label></div>
       <div class="row">${ftin("height", obj.height || P.settings.wallHeight, "Height")}</div>
       <div class="acts"><button data-a="split">Split in two</button><button data-a="del" class="danger">Delete wall</button></div>`;
@@ -311,10 +357,12 @@ function renderProps() {
       ${def.fabric ? `<div class="row"><span class="lbl">Fabric</span>${swatches("fabric", FABRICS, obj.fabric)}</div>` : ""}
       <div class="acts"><button data-a="dup">Duplicate</button><button data-a="del" class="danger">Delete</button></div>`;
   } else if (s.kind === "room") {
-    const r = app.analysis().rooms.find((x) => x.meta.id === obj.id);
-    h = `<div class="ph"><b>Room</b><span class="muted">${r ? Math.round(G.sqft(r.area)) + " sq ft" : ""}</span></div>
-      <div class="row"><label>Name<input data-k="name" value="${esc(obj.name)}" placeholder="${esc(r ? r.name : "Room")}"></label></div>
-      <div class="row"><label>Floor<select data-k="floor">${FLOORS.map((f) => `<option value="${f.id}" ${f.id === obj.floor ? "selected" : ""}>${f.name}</option>`).join("")}</select></label></div>`;
+    const r = app.analysis().rooms.find((x) => x.meta.id === obj.id), f = r && RZ.roomFrame(r);
+    h = `<div class="ph"><b>Room</b><span class="muted">${r ? Math.round(G.sqft(r.area)) + " sq ft" : ""}</span></div>`;
+    if (f) h += `${sizeRows("rw", f.w, "Width (inside)", "sx", [["-1", "left"], ["1", "right"]], String(s.sx || 1), "side")}
+      ${sizeRows("rl", f.l, "Length (inside)", "sy", [["-1", "top"], ["1", "bottom"]], String(s.sy || 1), "side")}`;
+    h += `<div class="row"><label>Name<input data-k="name" value="${esc(obj.name)}" placeholder="${esc(r ? r.name : "Room")}"></label>
+      <label>Floor<select data-k="floor">${FLOORS.map((f) => `<option value="${f.id}" ${f.id === obj.floor ? "selected" : ""}>${f.name}</option>`).join("")}</select></label></div>`;
   }
   box.innerHTML = `<button class="x" data-a="close" aria-label="Close">✕</button>${h}`;
   box.hidden = false;
@@ -343,13 +391,47 @@ function bindProps(box, s, obj) {
     if (a === "center") { const w = P.walls.find((x) => x.id === obj.wall); obj.pos = G.wallLen(w) / 2; return app.commit(); }
   });
   $$("[data-sw]", box).forEach((sw) => $$("button", sw).forEach((b) => b.onclick = () => { obj[sw.dataset.sw] = b.dataset.v; app.commit(); }));
+  $$("[data-mv]", box).forEach((sg) => $$("button", sg).forEach((b) => b.onclick = () => {
+    s[sg.dataset.mv] = sg.dataset.mv === "end" ? b.dataset.v : +b.dataset.v;
+    $$("button", sg).forEach((x) => x.classList.toggle("on", x === b));
+    app.editor.draw();
+  }));
+  if (s.kind === "wall") {
+    bindAdjust(box, "len", () => G.wallLen(app.find(s)), (v) => RZ.resizeWall(app.project, s.id, v, s.end || "b"));
+  }
+  if (s.kind === "room") {
+    const room = () => app.analysis().rooms.find((x) => x.meta.id === s.id);
+    for (const [name, axis, key, dim] of [["rw", "x", "sx", "w"], ["rl", "y", "sy", "l"]]) {
+      bindAdjust(box, name, () => { const r = room(); return r ? RZ.roomFrame(r)[dim] : 0; },
+        (v) => { const r = room(); return !!r && RZ.resizeRoom(app.project, r, axis, s[key] || 1, v); });
+    }
+  }
   const onChange = (el, fn) => { el.addEventListener("change", fn); el.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); el.blur(); } }); };
-  $$("[data-ft],[data-in]", box).forEach((el) => onChange(el, () => {
+  // feet + inches are one value: apply it when you leave the pair, not when you hop from feet to inches
+  // (that used the old inches and rebuilt the panel, which closes the phone keyboard mid-typing)
+  const onPair = (el, fn) => {
+    const name = el.dataset.ft || el.dataset.in;
+    el.addEventListener("change", () => { el.dataset.dirty = "1"; });
+    el.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); el.blur(); } });
+    el.addEventListener("focusout", () => setTimeout(() => {
+      const ae = document.activeElement;
+      if (ae && ae !== el && box.contains(ae) && (ae.dataset.ft === name || ae.dataset.in === name)) return;
+      const pair = $$(`[data-ft="${name}"],[data-in="${name}"]`, box);
+      if (!pair.some((x) => x.dataset.dirty)) return;
+      pair.forEach((x) => delete x.dataset.dirty);
+      fn();
+    }, 0));
+  };
+  $$("[data-ft],[data-in]", box).forEach((el) => onPair(el, () => {
     const name = el.dataset.ft || el.dataset.in, val = readFtIn(box, name);
     if (!(val >= 0)) return;
     if (s.kind === "wall") {
-      if (name === "len") return app.setWallLength(obj, val);
+      if (name === "len") return app.setWallLength(obj, val, s.end || "b");
       if (name === "height") { obj.height = Math.abs(val - P.settings.wallHeight) < 0.01 ? null : val; return app.commit(); }
+    }
+    if (s.kind === "room") {
+      if (name === "rw") return app.setRoomSize(obj.id, "x", s.sx || 1, val);
+      if (name === "rl") return app.setRoomSize(obj.id, "y", s.sy || 1, val);
     }
     if (s.kind === "opening") {
       if (name === "width" && val >= 12) obj.width = val;
@@ -509,8 +591,42 @@ function setTool(t) {
   if (t !== "select") { app.select(null); showLibrary(false); }
   updateWallbar();
 }
+/** The wall that ends at the tip of the wall run being drawn, and which of its ends is the tip. */
+function lastDrawnWall() {
+  const ch = app.editor && app.editor.chain;
+  if (!ch || ch.pts.length < 2) return null;
+  const tip = ch.pts[ch.pts.length - 1], prev = ch.pts[ch.pts.length - 2];
+  for (const w of app.project.walls) {
+    if (G.dist(w.b, tip) < 0.2 && G.dist(w.a, prev) < 0.2) return { w, end: "b" };
+    if (G.dist(w.a, tip) < 0.2 && G.dist(w.b, prev) < 0.2) return { w, end: "a" };
+  }
+  return null;
+}
+function bindWallbarAdjust() {
+  const bar = $("#wallbar");
+  bindAdjust(bar, "lw",
+    () => { const l = lastDrawnWall(); return l ? G.wallLen(l.w) : 0; },
+    (v) => {
+      const ch = app.editor.chain, l = lastDrawnWall();
+      if (!l) return false;
+      const id = l.w.id, end = l.end;
+      const ok = RZ.resizeWall(app.project, id, v, end, { alone: true });
+      const w = app.project.walls.find((x) => x.id === id);
+      if (ok && w) ch.pts[ch.pts.length - 1] = { ...w[end] };
+      return ok;
+    },
+    () => {                                       // part of drawing that wall: one undo step takes it all back
+      app.amend();
+      const ch = app.editor.chain;
+      if (ch && ch.marks) ch.marks[ch.marks.length - 1] = app.cur;
+      updateWallbar();
+    });
+}
 function updateWallbar() {
   const chain = app.editor && app.editor.chain;
+  const l = lastDrawnWall();
+  $("#wbLast").hidden = !l;
+  if (l) { const L = G.wallLen(l.w); $('[data-ft="lw"]').value = G.ftPart(L); $('[data-in="lw"]').value = G.inPart(L); }
   $("#wbHint").textContent = chain ? "Drag or tap to the next corner, or type a length and pick a direction." : "Tap where the wall starts, then drag or tap to its end. Or type a length and pick a direction.";
   $("#wbDone").hidden = !chain;
 }
@@ -816,6 +932,18 @@ function init() {
   app.editor = new PlanEditor($("#plan"), app);
   new ResizeObserver(() => document.documentElement.style.setProperty("--tbh", $("#toolbar").offsetHeight + "px")).observe($("#toolbar"));
   app.editor.app.onChainChange = updateWallbar;
+  bindWallbarAdjust();
+  $$('#wbLast [data-ft="lw"], #wbLast [data-in="lw"]').forEach((el) => el.addEventListener("change", () => {
+    const v = readFtIn($("#wbLast"), "lw"), l = lastDrawnWall();
+    if (!(v >= 2) || !l) return;
+    const ch = app.editor.chain, id = l.w.id, end = l.end;
+    if (RZ.resizeWall(app.project, id, v, end, { alone: true })) {
+      const w = app.project.walls.find((x) => x.id === id);
+      if (w) ch.pts[ch.pts.length - 1] = { ...w[end] };
+      app.amend(); if (ch.marks) ch.marks[ch.marks.length - 1] = app.cur;
+    }
+    updateWallbar();
+  }));
   $("#bHome").onclick = goHome;
   $("#bUndo").onclick = () => app.undo();
   $("#bRedo").onclick = () => app.redo();
@@ -842,8 +970,9 @@ function init() {
       const xs = P.walls.flatMap((w) => [w.a.x, w.b.x]), ys = P.walls.flatMap((w) => [w.a.y, w.b.y]);
       x0 = Math.max(...xs); y0 = Math.min(...ys); note = "Added on the right side, sharing the wall.";
     }
-    app.addRoomRect({ x: x0, y: y0 }, { x: x0 + ow, y: y0 + ol });
-    setTool("select"); app.editor.fit();
+    setTool("select");
+    app.addRoomRect({ x: x0, y: y0 }, { x: x0 + ow, y: y0 + ol }, { select: true });
+    app.editor.fit();
     if (note) toast(note);
   };
   $("#bNew").onclick = newPlanDialog;

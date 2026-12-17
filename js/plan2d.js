@@ -1,5 +1,6 @@
 // The 2D plan: drawing (shared by the editor and the printed sheet) and the touch/mouse editor.
 import * as G from "./geom.js";
+import * as RZ from "./resize.js";
 import { BY_TYPE, drawSymbol } from "./catalog.js";
 
 export const FLOOR_TINT = { oak: "#f1e6d3", walnut: "#e8dccb", lvp: "#ebebe8", tile: "#eef2f5", tile_dark: "#e1e5ea", carpet: "#ede8f1", concrete: "#e9e9e6" };
@@ -230,8 +231,38 @@ export function drawPlan(ctx, P, A, k, opts = {}) {
   // the selected wall's ends
   if (!print && sel && sel.kind === "wall") {
     const w = P.walls.find((x) => x.id === sel.id);
-    if (w) for (const p of [w.a, w.b]) { ctx.beginPath(); ctx.arc(p.x, p.y, 9 * k, 0, Math.PI * 2); ctx.fillStyle = "#fff"; ctx.fill(); ctx.lineWidth = 2.5 * k; ctx.strokeStyle = "#1d6fd8"; ctx.stroke(); }
+    if (w) for (const e of ["a", "b"]) {
+      const p = w[e], moving = (sel.end || "b") === e;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 9 * k, 0, Math.PI * 2);
+      ctx.fillStyle = moving ? "#1d6fd8" : "#fff"; ctx.fill(); ctx.lineWidth = 2.5 * k; ctx.strokeStyle = moving ? "#fff" : "#1d6fd8"; ctx.stroke();
+      if (moving) { const d = G.unit(G.sub(p, w[e === "a" ? "b" : "a"])); arrow(ctx, k, G.add(p, G.mul(d, 13 * k)), d); }
+    }
   }
+  // the selected room's sides that move when its size changes
+  if (!print && sel && sel.kind === "room") {
+    const r = A.rooms.find((x) => x.meta.id === sel.id);
+    if (r) {
+      const f = RZ.roomFrame(r);
+      for (const [axis, sign, u] of [["x", sel.sx || 1, f.ax], ["y", sel.sy || 1, f.ay]]) {
+        const side = RZ.roomSide(r, axis, sign), d = G.mul(u, sign);
+        ctx.beginPath();
+        for (const e of side) { ctx.moveTo(e.a.x, e.a.y); ctx.lineTo(e.b.x, e.b.y); }
+        ctx.lineWidth = 5 * k; ctx.strokeStyle = "#1d6fd8"; ctx.lineCap = "round"; ctx.stroke(); ctx.lineCap = "butt";
+        const longest = side.reduce((m, e) => (!m || G.dist(e.a, e.b) > G.dist(m.a, m.b) ? e : m), null);
+        if (longest) arrow(ctx, k, G.add(G.lerp(longest.a, longest.b, 0.5), G.mul(d, -14 * k)), d);
+      }
+    }
+  }
+}
+
+/** A small filled arrow at p pointing along d (screen-sized). */
+function arrow(ctx, k, p, d) {
+  const n = G.perp(d), s = 7 * k;
+  ctx.beginPath();
+  ctx.moveTo(p.x + d.x * s, p.y + d.y * s);
+  ctx.lineTo(p.x - d.x * s * 0.6 + n.x * s * 0.8, p.y - d.y * s * 0.6 + n.y * s * 0.8);
+  ctx.lineTo(p.x - d.x * s * 0.6 - n.x * s * 0.8, p.y - d.y * s * 0.6 - n.y * s * 0.8);
+  ctx.closePath(); ctx.fillStyle = "#1d6fd8"; ctx.fill();
 }
 
 function drawDims(ctx, P, A, k, st, opts) {
@@ -420,7 +451,7 @@ export class PlanEditor {
             if (G.dist(hit, p) < 12 * k) return { ...hit, hard: true };
           }
         }
-        const Ls = Math.max(snap, Math.round(L / snap) * snap);
+        const Ls = Math.max(RZ.STEP, RZ.q(L));                    // lengths go in ¼" steps
         q = G.add(from, G.mul(dir, Ls));
         // running level or plumb: line the end up with other wall ends (squares rooms up)
         const level = Math.abs(dir.y) < 1e-6, plumb = Math.abs(dir.x) < 1e-6;
@@ -437,6 +468,12 @@ export class PlanEditor {
     // onto a wall
     for (const w of P.walls) { const n = G.nearestOnSeg(p, w.a, w.b); if (n.d < 12 * k) return { ...n.p, hard: true }; }
     return { x: Math.round(q.x / snap) * snap, y: Math.round(q.y / snap) * snap };
+  }
+
+  /** The far corner of a room being dragged out: onto walls/corners if close, else ¼" steps from the first corner. */
+  roomCorner(p) {
+    const q = this.snapPoint(p, null), a = this.rect.a;
+    return q.hard ? q : { x: a.x + RZ.q(p.x - a.x), y: a.y + RZ.q(p.y - a.y) };
   }
 
   /** Put an item flush against the nearest wall face (back to the wall), if one is close. */
@@ -607,7 +644,7 @@ export class PlanEditor {
       const from = this.chain ? (this.chainFresh ? this.chain.pts[0] : this.chain.pts[this.chain.pts.length - 1]) : null;
       this.cursor = this.snapPoint(p, from); this.draw(); return;
     }
-    if (this.tool === "room" && this.rect) { this.rect.b = this.snapPoint(p, null); this.draw(); return; }
+    if (this.tool === "room" && this.rect) { this.rect.b = this.roomCorner(p); this.draw(); return; }
     const dr = this.drag;
     if (!dr) return;
     if (!dr.moved && G.dist(s, this.downAt.s) < 5) return;
@@ -634,8 +671,7 @@ export class PlanEditor {
     } else if (h.kind === "wall") {
       const w = P.walls.find((x) => x.id === h.id);
       const n = G.perp(G.unit(G.sub(dr.orig.b, dr.orig.a)));
-      const snap = P.settings.snap || 3;
-      const off = Math.round(G.dot({ x: dx, y: dy }, n) / snap) * snap;
+      const off = RZ.q(G.dot({ x: dx, y: dy }, n));
       const mv = G.mul(n, off);
       w.a = G.add(dr.orig.a, mv); w.b = G.add(dr.orig.b, mv);
       for (const l of dr.links) l.w[l.end] = G.add(l.orig, mv);
@@ -682,7 +718,7 @@ export class PlanEditor {
     }
     if (this.tool === "room") {
       const r = this.rect; this.rect = null;
-      if (r && Math.abs(r.b.x - r.a.x) >= 24 && Math.abs(r.b.y - r.a.y) >= 24) this.app.addRoomRect(r.a, r.b);
+      if (r && Math.abs(r.b.x - r.a.x) >= 24 && Math.abs(r.b.y - r.a.y) >= 24) this.app.addRoomRect(r.a, r.b, { select: true });
       this.draw(); return;
     }
     const dr = this.drag; this.drag = null; this.guides = [];
@@ -690,7 +726,7 @@ export class PlanEditor {
     if (dr.pan) { if (!dr.moved) this.app.select(null); this.draw(); return; }
     if (!dr.moved) {
       const h = dr.h.kind === "wallEnd" ? { kind: "wall", id: dr.h.id } : dr.h;
-      this.app.select(h);
+      this.app.select({ ...h, at: p });                         // where it was tapped = the side that moves
     } else {
       this.app.commit();
     }
