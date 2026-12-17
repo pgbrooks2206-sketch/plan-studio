@@ -82,8 +82,32 @@ export function fromBuilding(b, levelIndex = 0) {
     }
   };
 
+  // How much of a room's outline runs along a scanned wall's inside face. An outline that doesn't (a room the
+  // walls don't close in, traced from the bits of floor the scanner saw) would make dozens of stray walls, so
+  // its walls come from the scanned walls alone.
+  const along = (r) => {
+    let on = 0, all = 0;
+    const n = r.poly.length;
+    for (let i = 0; i < n; i++) {
+      const p = r.poly[i], q = r.poly[(i + 1) % n], len = G.dist(p, q);
+      all += len;
+      if (len < 0.5) continue;
+      const d = G.unit(G.sub(q, p)), m = G.lerp(p, q, 0.5);
+      const hit = scanWalls.some((w) => {
+        const wd = G.unit(G.sub(w.b, w.a));
+        if (Math.abs(G.cross(d, wd)) > 0.06) return false;
+        const off = Math.abs(G.cross(wd, G.sub(m, w.a))), t = G.dot(G.sub(m, w.a), wd);
+        return Math.abs(off - w.t / 2) < 3 && t > -6 && t < G.dist(w.a, w.b) + 6;
+      });
+      if (hit) on += len;
+    }
+    return all > 0 ? on / all : 0;
+  };
+  const traced = rooms.filter((r) => along(r) >= 0.8);
+  const loose = rooms.length - traced.length;
+
   // 1) every room's outline, set back to the wall centers
-  for (const r of rooms) {
+  for (const r of traced) {
     const n = r.poly.length, lines = [];
     for (let i = 0; i < n; i++) {
       const p = r.poly[i], q = r.poly[(i + 1) % n], d = G.unit(G.sub(q, p)), m = G.lerp(p, q, 0.5);
@@ -183,6 +207,7 @@ export function fromBuilding(b, levelIndex = 0) {
   });
 
   const notes = [...(b.notes || [])];
+  if (loose) notes.push(`${loose === 1 ? "A room isn't" : `${loose} rooms aren't`} closed in by the walls the scanner found — its walls were drawn from the scan; check for gaps.`);
   if (skipped) notes.push(`${skipped} door${skipped > 1 ? "s/windows" : "/window"} couldn't be placed in a wall.`);
   return {
     walls: out, openings, items: [], rooms: roomMeta,
