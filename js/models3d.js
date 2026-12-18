@@ -151,6 +151,7 @@ export const M = {
   frosted: () => S("frosted", { color: "#ffffff", emissive: "#fff2dc", emissiveIntensity: 1.25, roughness: 0.6 }),
   shadeGlow: () => S("shadeGlow", { color: "#f3ede2", emissive: "#ffe3b8", emissiveIntensity: 0.55, roughness: 0.9, side: THREE.DoubleSide }),
   ceiling: () => S("ceiling", { color: "#fbfbf8", roughness: 0.95 }),
+  roof: () => S("roof", { color: "#6b6560", roughness: 0.9 }),
   wallCap: () => S("wallCap", { color: "#5d636b", roughness: 0.9 }),
   ground: () => S("ground", { color: "#e7e4dc", roughness: 1 }),
   led: () => S("led", { color: "#ff3b30", emissive: "#ff2b20", emissiveIntensity: 2 }),

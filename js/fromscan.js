@@ -22,6 +22,58 @@ export function ceilingNote(room) {
   }
 }
 
+/**
+ * A room's ceiling in plan inches, for the walk-through and the plan: its low and high heights, a tray's raised
+ * outline, and a sloped ceiling's planes (height = h + gx·x + gy·y; the lowest one counts, cut off by flatTop).
+ */
+function ceilingShape(room, P, R) {
+  const c = room.ceiling, base = (room.ceilingHeight || 2.4384) * M2IN;
+  const out = { kind: c ? c.kind : "flat", low: r8(c ? c.low * M2IN : base), high: r8(c ? c.high * M2IN : base) };
+  if (c && c.kind === "tray" && Array.isArray(c.trayOutline) && c.trayOutline.length >= 3) {
+    out.tray = c.trayOutline.map((q) => { const p = P(q); return { x: r8(p.x), y: r8(p.y) }; });
+  }
+  if (c && Array.isArray(c.planes) && c.planes.length) {
+    out.planes = c.planes.map((pl) => { const g = R(pl.gradient); return { gx: +g.x.toFixed(5), gy: +g.y.toFixed(5), h: +(pl.height * M2IN).toFixed(2) }; });
+    if (c.flatTop != null) out.flatTop = r8(c.flatTop * M2IN);
+  }
+  return out;
+}
+
+/**
+ * A room outline with its thin out-and-back slivers cut off: where a short wall stands in the room, the scanner's
+ * outline runs up one side of it and back down the other. That wall is added on its own (step 2 below).
+ */
+export function despike(poly) {
+  let p = poly.slice(), again = true, cut = false;
+  while (again && p.length > 4) {
+    again = false;
+    const n = p.length;
+    search: for (let i = 0; i < n; i++) {
+      for (let k = Math.floor(n / 2); k >= 2; k--) {
+        const j = (i + k) % n;
+        if (G.dist(p[i], p[j]) > 10) continue;                       // a neck under 10"
+        const loop = [];
+        for (let m = 0; m <= k; m++) loop.push(p[(i + m) % n]);
+        let per = 0, reach = 0;
+        for (let m = 0; m < loop.length; m++) { per += G.dist(loop[m], loop[(m + 1) % loop.length]); reach = Math.max(reach, G.dist(p[i], loop[m])); }
+        if (reach < 18 || (2 * Math.abs(G.polyArea(loop))) / per > 6) continue;   // long, and under 6" wide on average
+        const rest = p.filter((_, m) => (m - i + n) % n === 0 || (m - i + n) % n >= k);
+        if (rest.length < 3 || Math.abs(G.polyArea(rest)) < Math.abs(G.polyArea(loop))) continue;   // the room is the rest
+        p = rest;
+        again = cut = true;
+        break search;
+      }
+    }
+  }
+  // where a sliver was cut, its neck leaves a corner in a straight wall: straighten it
+  for (let i = 0; cut && p.length > 3 && i < p.length; ) {
+    const a = p[(i + p.length - 1) % p.length], b = p[i], c = p[(i + 1) % p.length], ac = G.dist(a, c);
+    if (ac > 0 && Math.abs(G.cross(G.sub(c, a), G.sub(b, a))) / ac < 1.5 && G.dot(G.sub(b, a), G.sub(c, b)) >= 0) p.splice(i, 1);
+    else i++;
+  }
+  return p;
+}
+
 /** Opening types the plan uses for each kind of opening the scanner finds. */
 function openingType(o, widthIn) {
   if (o.kind === "window") return widthIn >= 60 ? "window_wide" : "window";
@@ -52,7 +104,7 @@ export function fromBuilding(b, levelIndex = 0) {
   const R = (q) => ({ x: c * q[0] - s * q[1], y: s * q[0] + c * q[1] });            // directions (no scale)
   const scanWalls = (L.walls || []).map((w) => ({ a: P(w.a), b: P(w.b), t: w.thickness * M2IN, h: w.height * M2IN }));
   const rooms = (L.rooms || []).filter((r) => r.polygon && r.polygon.length >= 3)
-    .map((r) => ({ src: r, poly: r.polygon.map(P), low: (r.ceilingHeight || 2.4384) * M2IN }));
+    .map((r) => ({ src: r, poly: despike(r.polygon.map(P)), low: (r.ceilingHeight || 2.4384) * M2IN }));
 
   const lows = rooms.map((r) => r.low).sort((x, y) => x - y);
   const H = lows.length ? r8(lows[Math.floor(lows.length / 2)]) : r8(Math.min(...scanWalls.map((w) => w.h).concat([96])));
@@ -203,13 +255,21 @@ export function fromBuilding(b, levelIndex = 0) {
   // 5) room names and ceiling notes
   const roomMeta = rooms.map((r) => {
     const lp = G.labelPoint(r.poly);
-    return { id: G.uid("r"), x: r8(lp.x), y: r8(lp.y), name: (r.src.name || "").slice(0, 40), floor: "oak", note: ceilingNote(r.src) };
+    return { id: G.uid("r"), x: r8(lp.x), y: r8(lp.y), name: (r.src.name || "").slice(0, 40), floor: "oak", note: ceilingNote(r.src),
+      ceiling: ceilingShape(r.src, P, R) };
   });
 
   const notes = [...(b.notes || [])];
   if (loose) notes.push(`${loose === 1 ? "A room isn't" : `${loose} rooms aren't`} closed in by the walls the scanner found — its walls were drawn from the scan; check for gaps.`);
   if (skipped) notes.push(`${skipped} door${skipped > 1 ? "s/windows" : "/window"} couldn't be placed in a wall.`);
+  // a roof the scan saw from outside sits on the top level: its parts in plan inches, heights above this floor
+  const roof = levelIndex === b.levels.length - 1 ? (b.roof || []).filter((q) => q.outline && q.outline.length >= 3).map((q) => {
+    const g = R(q.gradient);
+    return { outline: q.outline.map((v) => { const p = P(v); return { x: r8(p.x), y: r8(p.y) }; }), gx: +g.x.toFixed(5), gy: +g.y.toFixed(5),
+      h: +((q.height - L.elevation) * M2IN).toFixed(2) };
+  }) : [];
   return {
+    ...(roof.length ? { roof } : {}),
     walls: out, openings, items: [], rooms: roomMeta,
     settings: { wallHeight: H, wallThickness: DEFAULT_T, wallColor: "white", floor: "oak", snap: 3, dims: true },
     source: { kind: "scan", engine: b.engineVersion || "", level: levelIndex + 1, levels: b.levels.length, stage: b.stage || "", notes },

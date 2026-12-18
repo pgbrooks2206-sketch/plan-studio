@@ -7,6 +7,80 @@ import { BY_TYPE } from "./catalog.js";
 import { buildItem, buildOpening, floorMaterial, wallMat, M, unitBox } from "./models3d.js";
 
 const IN = 0.0254;                 // inches → meters
+
+// ---------------------------------------------------------------- ceilings (walk-through only)
+const CEIL = new Map();
+/** Ceiling and wall-infill materials, seen from either side (a tray's step, a gable). */
+function twoSided(key, base) {
+  if (!CEIL.has(key)) { const m = base.clone(); m.side = THREE.DoubleSide; CEIL.set(key, m); }
+  return CEIL.get(key);
+}
+
+/** Ceiling height (inches) over plan point p: the room's scanned ceiling, else the wall height. */
+function ceilingOver(A, p, H) {
+  const r = A.rooms.find((x) => G.pointInPoly(p, x.inner));
+  return r ? G.ceilingAt(G.roomCeiling(r.meta.ceiling, r.inner), p, H) : H;
+}
+
+/** Triangles → a mesh in plan inches (x, height, y), each facing `down` or not. */
+function triMesh(tris, mat, down) {
+  const pos = [];
+  for (const [a, b, c] of tris) {
+    const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+    const ny = uz * vx - ux * vz;
+    const flip = down != null && (down ? ny > 0 : ny < 0);
+    for (const q of flip ? [a, c, b] : [a, b, c]) pos.push(q[0] * IN, q[1] * IN, q[2] * IN);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.computeVertexNormals();
+  const m = new THREE.Mesh(g, mat); m.userData.own = true; m.receiveShadow = true;
+  return m;
+}
+
+/**
+ * A room's ceiling for the walk-through: flat, a tray (the raised middle and its step), or sloped (vault,
+ * cathedral), from the scan. Where the ceiling rises above the walls (a gable end, a tall tray room), the wall
+ * is carried up to it.
+ */
+function ceilingMeshes(r, H, wallColor) {
+  const c = G.roomCeiling(r.meta.ceiling, r.inner), out = [];
+  const { pieces, steps } = G.ceilingPieces(c, r.inner, H);
+  const cm = twoSided("ceiling", M.ceiling()), wm = twoSided("wall:" + wallColor, wallMat(wallColor));
+  const tris = [];
+  for (const pc of pieces) {
+    const v2 = (q) => new THREE.Vector2(q.x, q.y), pts = pc.poly.map(v2), holes = pc.holes.map((h) => h.map(v2));
+    const all = [...pc.poly, ...pc.holes.flat()], ht = (q) => pc.plane.h + pc.plane.gx * q.x + pc.plane.gy * q.y;
+    for (const [i, j, k] of THREE.ShapeUtils.triangulateShape(pts, holes)) {
+      tris.push([i, j, k].map((m) => [all[m].x, ht(all[m]), all[m].y]));
+    }
+  }
+  if (tris.length) out.push(triMesh(tris, cm, true));
+  const side = [];
+  for (const st of steps) {
+    side.push([[st.a.x, st.low, st.a.y], [st.b.x, st.low, st.b.y], [st.b.x, st.high, st.b.y]]);
+    side.push([[st.a.x, st.low, st.a.y], [st.b.x, st.high, st.b.y], [st.a.x, st.high, st.a.y]]);
+  }
+  if (side.length) out.push(triMesh(side, cm, null));
+  // walls carried up to a ceiling that's higher than they are
+  const up = [], n = r.inner.length;
+  for (let i = 0; i < n; i++) {
+    const a = r.inner[i], b = r.inner[(i + 1) % n], L = G.dist(a, b), wall = r.edges[i] && r.edges[i].wall;
+    const top = (wall && wall.height) || H;
+    if (L < 1) continue;
+    const N = Math.max(2, Math.ceil(L / 6)), pts = [];
+    for (let k = 0; k <= N; k++) { const p = G.lerp(a, b, k / N); pts.push({ p, h: Math.max(top, G.ceilingAt(c, p, H)) }); }
+    if (!pts.some((q) => q.h > top + 0.25)) continue;
+    for (let k = 0; k < N; k++) {
+      const p = pts[k], q = pts[k + 1];
+      if (p.h <= top + 0.01 && q.h <= top + 0.01) continue;
+      up.push([[p.p.x, top, p.p.y], [q.p.x, top, q.p.y], [q.p.x, q.h, q.p.y]]);
+      up.push([[p.p.x, top, p.p.y], [q.p.x, q.h, q.p.y], [p.p.x, p.h, p.p.y]]);
+    }
+  }
+  if (up.length) out.push(triMesh(up, wm, null));
+  return out;
+}
 const EYE = 64 * IN;               // eye height when walking
 const BODY = 0.22;                 // walking "body" radius (m)
 const MAX_LIGHTS = 12;             // point lights (phones slow down with many)
@@ -32,6 +106,7 @@ export class Viewer {
       <div class="v3top">
         <div class="seg"><button data-v="orbit" class="on">Dollhouse</button><button data-v="walk">Walk</button></div>
         <button class="pill" data-v="light">☀︎ Day</button>
+        <button class="pill" data-v="roof" hidden>Roof</button>
         <button class="pill" data-v="shot" aria-label="Save a picture">📷</button>
       </div>
       <div class="joy" hidden><div class="knob"></div></div>
@@ -65,6 +140,14 @@ export class Viewer {
     this.applyLighting();
   }
 
+  /** The Roof button only when the plan has a scanned roof; the roof only in the dollhouse, when it's on. */
+  syncRoof() {
+    const has = !!(this.roof && this.roof.children.length), b = this.el.querySelector('[data-v="roof"]');
+    if (b) { b.hidden = !has || this.mode === "walk"; b.classList.toggle("on", !!this.showRoof); }
+    if (this.roof) this.roof.visible = has && !!this.showRoof && this.mode !== "walk";
+    this.dirty = true;
+  }
+
   // ------------------------------------------------------------ UI
   bindUI() {
     const el = this.el, cv = this.renderer.domElement;
@@ -72,6 +155,7 @@ export class Viewer {
       const v = b.dataset.v;
       if (v === "orbit" || v === "walk") this.setMode(v);
       if (v === "light") { this.night = !this.night; b.textContent = this.night ? "☾ Night" : "☀︎ Day"; this.applyLighting(); }
+      if (v === "roof") { this.showRoof = !this.showRoof; this.syncRoof(); }
       if (v === "shot") this.snapshot();
       if (v === "add") this.app.openLibrary(!this.app.libraryOpen());
     });
@@ -225,7 +309,7 @@ export class Viewer {
         group.scale.setScalar(IN);
         this.ghost = { src: payload, obj: group }; this.scene.add(group);
       }
-      const def = BY_TYPE[g.item.type] || {}, y = def.mount === "wall" ? g.item.elev : def.mount === "ceiling" ? H : 0;
+      const def = BY_TYPE[g.item.type] || {}, y = def.mount === "wall" ? g.item.elev : def.mount === "ceiling" ? ceilingOver(this.app.analysis(), g.item, H) : 0;
       this.ghost.obj.position.set(g.item.x * IN, y * IN, g.item.y * IN);
       this.ghost.obj.rotation.y = -g.item.rot * Math.PI / 180;
     } else {
@@ -315,6 +399,7 @@ export class Viewer {
       this.controls.update();
     }
     if (this.ceilings) this.ceilings.visible = m === "walk";     // walking: the ceiling shades the sun, daylight comes in the windows
+    this.syncRoof();
     this.applyLighting();
     this.dirty = true;
   }
@@ -421,6 +506,17 @@ export class Viewer {
         W.add(g);
       }
     }
+    // a roof the scan saw from outside: in the dollhouse, when asked for
+    this.roof = new THREE.Group(); W.add(this.roof);
+    const rm = twoSided("roof", M.roof());
+    for (const q of P.roof || []) {
+      const ht = (p) => q.h + q.gx * p.x + q.gy * p.y, tris = [];
+      for (const [i, j, k] of THREE.ShapeUtils.triangulateShape(q.outline.map((p) => new THREE.Vector2(p.x, p.y)), [])) {
+        tris.push([i, j, k].map((m) => [q.outline[m].x, ht(q.outline[m]), q.outline[m].y]));
+      }
+      if (tris.length) { const m = triMesh(tris, rm, false); m.castShadow = true; this.roof.add(m); }
+    }
+    this.syncRoof();
     // floors, ceilings, baseboards
     this.ceilings = new THREE.Group(); this.ceilings.visible = this.mode === "walk"; W.add(this.ceilings);
     for (const r of A.rooms) {
@@ -428,9 +524,7 @@ export class Viewer {
       fl.rotateX(-Math.PI / 2);
       const f = new THREE.Mesh(fl, floorMaterial(r.meta.floor)); f.position.y = 0.002; f.receiveShadow = true; f.userData.own = true; W.add(f);
       this.pickables.push(f);
-      const cg = new THREE.ShapeGeometry(new THREE.Shape(r.inner.map((p) => new THREE.Vector2(p.x * IN, p.y * IN))));
-      cg.rotateX(Math.PI / 2);
-      const ce = new THREE.Mesh(cg, M.ceiling()); ce.position.y = H * IN; ce.userData.own = true; ce.castShadow = true; this.ceilings.add(ce);
+      for (const m of ceilingMeshes(r, H, P.settings.wallColor)) this.ceilings.add(m);
       const n = r.inner.length;
       for (let i = 0; i < n; i++) {
         const a = r.inner[i], b = r.inner[(i + 1) % n], wall = r.edges[i].wall;
@@ -457,7 +551,7 @@ export class Viewer {
     for (const it of P.items) {
       const def = BY_TYPE[it.type]; if (!def) continue;
       const { group, lights: ls } = buildItem(it, { H });
-      const y = def.mount === "wall" ? it.elev : def.mount === "ceiling" ? H : 0;
+      const y = def.mount === "wall" ? it.elev : def.mount === "ceiling" ? ceilingOver(A, it, H) : 0;
       group.scale.setScalar(IN);
       group.position.set(it.x * IN, y * IN, it.y * IN);
       group.rotation.y = -it.rot * Math.PI / 180;

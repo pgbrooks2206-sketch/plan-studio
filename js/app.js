@@ -685,6 +685,7 @@ export function projectFromScan(b, level = 0, name, info) {
   p.walls = conv.walls; p.openings = conv.openings; p.rooms = conv.rooms; p.items = [];
   p.settings = { ...p.settings, ...conv.settings };
   p.source = conv.source;
+  if (conv.roof) p.roof = conv.roof;
   if (info) p.info = cleanInfo(info);
   return p;
 }
@@ -800,12 +801,37 @@ function cleanProject(p) {
     return it;
   });
   out.rooms = (Array.isArray(p.rooms) ? p.rooms : []).filter((r) => r && Number.isFinite(r.x) && Number.isFinite(r.y))
-    .map((r) => ({ id: id(r.id, "r"), x: r.x, y: r.y, name: str(r.name, 40), floor: pick(FLOORS, r.floor, out.settings.floor), ...(r.note ? { note: str(r.note, 60) } : {}) }));
+    .map((r) => ({ id: id(r.id, "r"), x: r.x, y: r.y, name: str(r.name, 40), floor: pick(FLOORS, r.floor, out.settings.floor), ...(r.note ? { note: str(r.note, 60) } : {}),
+      ...(cleanCeiling(r.ceiling) ? { ceiling: cleanCeiling(r.ceiling) } : {}) }));
   if (p.info && typeof p.info === "object") out.info = cleanInfo(p.info);
   if (p.source && typeof p.source === "object" && p.source.kind === "scan") {
     const s = p.source;
     out.source = { kind: "scan", engine: str(s.engine, 20), level: num(s.level, 1), levels: num(s.levels, 1), stage: str(s.stage, 20),
       notes: (Array.isArray(s.notes) ? s.notes : []).slice(0, 12).map((n) => str(n, 240)) };
+  }
+  const roof = (Array.isArray(p.roof) ? p.roof : []).slice(0, 40).map((q) => {
+    if (!q || ![q.gx, q.gy, q.h].every(Number.isFinite) || Math.abs(q.gx) > 10 || Math.abs(q.gy) > 10) return null;
+    const outline = (Array.isArray(q.outline) ? q.outline : []).slice(0, 200).map(pt).filter(Boolean);
+    return outline.length >= 3 ? { outline, gx: q.gx, gy: q.gy, h: q.h } : null;
+  }).filter(Boolean);
+  if (roof.length) out.roof = roof;
+  return out;
+}
+/** A room's ceiling from a scan (see fromscan.js), checked: finite numbers in sane ranges, or nothing. */
+function cleanCeiling(c) {
+  if (!c || typeof c !== "object") return null;
+  const n = (v, lo, hi) => (typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi ? v : null);
+  const low = n(c.low, 48, 600), high = n(c.high, 48, 600);
+  if (low == null || high == null || high < low) return null;
+  const out = { kind: ["flat", "tray", "vault", "cathedral", "mixed"].includes(c.kind) ? c.kind : "flat", low, high };
+  if (Array.isArray(c.tray)) {
+    const t = c.tray.slice(0, 64).filter((p) => p && n(p.x, -1e5, 1e5) != null && n(p.y, -1e5, 1e5) != null).map((p) => ({ x: p.x, y: p.y }));
+    if (t.length >= 3) out.tray = t;
+  }
+  if (Array.isArray(c.planes)) {
+    const pl = c.planes.slice(0, 8).filter((q) => q && n(q.gx, -10, 10) != null && n(q.gy, -10, 10) != null && n(q.h, -1e5, 1e5) != null)
+      .map((q) => ({ gx: q.gx, gy: q.gy, h: q.h }));
+    if (pl.length) { out.planes = pl; if (n(c.flatTop, 48, 600) != null) out.flatTop = c.flatTop; }
   }
   return out;
 }

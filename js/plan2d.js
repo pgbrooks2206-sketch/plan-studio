@@ -220,6 +220,30 @@ export function drawPlan(ctx, P, A, k, opts = {}) {
   }
   // dimensions
   if (opts.dims !== false) drawDims(ctx, P, A, k, st, opts);
+  // ceilings from a scan, dashed (as on a reflected ceiling plan): a tray's raised part with its height, and the
+  // lines where sloped parts meet (a ridge) with the height there
+  for (const r of A.rooms) {
+    const c = G.roomCeiling(r.meta.ceiling, r.inner);
+    if (!c) continue;
+    const creases = G.ceilingCreases(c, r.inner);
+    if (!c.tray && !creases.length) continue;
+    ctx.save();
+    ctx.beginPath();
+    if (c.tray) poly(ctx, c.tray);
+    for (const e of creases) { ctx.moveTo(e.a.x, e.a.y); ctx.lineTo(e.b.x, e.b.y); }
+    ctx.setLineDash([9 * k, 6 * k]); ctx.lineWidth = 1.3 * k; ctx.strokeStyle = st.dim; ctx.stroke();
+    ctx.restore();
+    const tag = { px: print ? 8 : 10, color: st.dim, bg: print ? "rgba(255,255,255,0.9)" : "rgba(255,255,255,0.75)", weight: 600 };
+    if (c.tray) {
+      const ys = c.tray.map((q) => q.y), xs = c.tray.map((q) => q.x), top = Math.min(...ys);
+      label(ctx, k, `${G.fmt(c.high, 2)} CLG`, { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: top + 12 * k }, tag);
+    }
+    const longest = creases.reduce((m, e) => (!m || G.dist(e.a, e.b) > G.dist(m.a, m.b) ? e : m), null);
+    if (longest) {
+      const m = G.lerp(longest.a, longest.b, 0.35), d = G.sub(longest.b, longest.a);
+      label(ctx, k, `${G.fmt(G.ceilingAt(c, m, 0), 2)}`, m, { ...tag, ang: Math.atan2(d.y, d.x) });
+    }
+  }
   // room names
   for (const r of A.rooms) {
     const lines = [r.name.toUpperCase(), `${Math.round(G.sqft(r.area))} sq ft`];

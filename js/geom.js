@@ -297,3 +297,99 @@ export function innerEdges(room) {
 // ---------------------------------------------------------------- misc
 let idn = Date.now() % 100000;
 export const uid = (p) => `${p}${(idn++).toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+
+// ---------------------------------------------------------------- ceilings (from a scan: see fromscan.js)
+// A room's ceiling: { kind, low, high, tray?: [pts], planes?: [{ gx, gy, h }], flatTop? } in inches. A sloped
+// ceiling's height at plan point p is the lowest of its planes (h + gx·x + gy·y), cut off by flatTop.
+
+/** Ceiling height (inches) at plan point p; H when the room has no ceiling description. */
+export function ceilingAt(c, p, H) {
+  if (!c) return H;
+  if (c.planes && c.planes.length) {
+    let v = Infinity;
+    for (const q of c.planes) v = Math.min(v, q.h + q.gx * p.x + q.gy * p.y);
+    if (c.flatTop != null) v = Math.min(v, c.flatTop);
+    return Math.max(c.low, Math.min(v, c.high));
+  }
+  if (c.tray && pointInPoly(p, c.tray)) return c.high;
+  return c.low;
+}
+
+/** Is a tray's raised outline usable in this room (all inside it)? */
+export function trayFits(c, poly) {
+  return !!(c && c.tray && c.tray.length >= 3 && c.tray.every((p) => pointInPoly(p, poly)));
+}
+
+/** Lines inside `poly` where sloped ceiling parts meet (ridges, valleys, the edge of a flat top). */
+export function ceilingCreases(c, poly) {
+  if (!c || !c.planes || !c.planes.length || poly.length < 3) return [];
+  const S = c.planes.map((q) => ({ gx: q.gx, gy: q.gy, h: q.h }));
+  if (c.flatTop != null) S.push({ gx: 0, gy: 0, h: c.flatTop });
+  const val = (q, p) => q.h + q.gx * p.x + q.gy * p.y;
+  const out = [];
+  for (let i = 0; i < S.length; i++) for (let j = i + 1; j < S.length; j++) {
+    const a = S[i], b = S[j], nx = a.gx - b.gx, ny = a.gy - b.gy, nn = Math.hypot(nx, ny);
+    if (nn < 1e-4) continue;
+    const n = { x: nx / nn, y: ny / nn }, k = (b.h - a.h) / nn, p0 = mul(n, k), d = perp(n);
+    const ts = poly.map((q) => dot(sub(q, p0), d)), t0 = Math.min(...ts), t1 = Math.max(...ts);
+    const N = Math.max(20, Math.ceil((t1 - t0) / 2));
+    let run = null;
+    for (let s = 0; s <= N; s++) {
+      const p = add(p0, mul(d, t0 + ((t1 - t0) * s) / N)), v = val(a, p);
+      const ok = pointInPoly(p, poly) && v > c.low + 0.5 && v < c.high + 0.5 && S.every((q, m) => m === i || m === j || val(q, p) >= v - 0.25);
+      if (ok) { if (run) run.b = p; else run = { a: p, b: p }; } else if (run) { out.push(run); run = null; }
+    }
+    if (run) out.push(run);
+  }
+  return out.filter((r) => dist(r.a, r.b) > 6);
+}
+
+/** The ceiling to use for a room: a tray outline that no longer fits the room (walls moved) is dropped. */
+export function roomCeiling(c, poly) {
+  if (!c) return null;
+  if (c.tray && !trayFits(c, poly)) { const { tray, ...rest } = c; return rest; }
+  return c;
+}
+
+/** Keep the part of a polygon where a·x + b·y + c ≤ 0. */
+function clipHalf(poly, a, b, c) {
+  const out = [], n = poly.length;
+  for (let i = 0; i < n; i++) {
+    const p = poly[i], q = poly[(i + 1) % n], fp = a * p.x + b * p.y + c, fq = a * q.x + b * q.y + c;
+    if (fp <= 0) out.push(p);
+    if ((fp < 0 && fq > 0) || (fp > 0 && fq < 0)) out.push(lerp(p, q, fp / (fp - fq)));
+  }
+  return out;
+}
+
+/**
+ * A room's ceiling as flat pieces: [{ poly, holes, plane: { gx, gy, h } }] (height = h + gx·x + gy·y), covering
+ * the room. Plus `steps`: the upright faces of a tray's step, [{ a, b, low, high }]. No ceiling → flat at H.
+ */
+export function ceilingPieces(c, poly, H) {
+  const flat = (h) => ({ gx: 0, gy: 0, h });
+  if (!c) return { pieces: [{ poly, holes: [], plane: flat(H) }], steps: [] };
+  if (c.tray) {
+    const steps = c.tray.map((a, i) => ({ a, b: c.tray[(i + 1) % c.tray.length], low: c.low, high: c.high }));
+    return { pieces: [{ poly, holes: [c.tray], plane: flat(c.low) }, { poly: c.tray, holes: [], plane: flat(c.high) }], steps };
+  }
+  if (!c.planes || !c.planes.length) return { pieces: [{ poly, holes: [], plane: flat(c.low) }], steps: [] };
+  const S = c.planes.map((q) => ({ gx: q.gx, gy: q.gy, h: q.h }));
+  if (c.flatTop != null) S.push(flat(c.flatTop));
+  S.push(flat(c.high));
+  const pieces = [], big = (p) => p.length >= 3 && Math.abs(polyArea(p)) > 1;
+  S.forEach((s, i) => {
+    let reg = poly;
+    for (let j = 0; j < S.length && reg.length >= 3; j++) {
+      if (j === i) continue;
+      const t = S[j], da = s.gx - t.gx, db = s.gy - t.gy, dc = s.h - t.h;
+      if (Math.abs(da) + Math.abs(db) < 1e-9) { if (dc > 0 || (dc === 0 && j < i)) reg = []; continue; }
+      reg = clipHalf(reg, da, db, dc);
+    }
+    if (!big(reg)) return;
+    const up = clipHalf(reg, -s.gx, -s.gy, c.low - s.h), down = clipHalf(reg, s.gx, s.gy, s.h - c.low);
+    if (big(up)) pieces.push({ poly: up, holes: [], plane: s });
+    if (big(down)) pieces.push({ poly: down, holes: [], plane: flat(c.low) });
+  });
+  return { pieces, steps: [] };
+}
