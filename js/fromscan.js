@@ -123,8 +123,8 @@ export function fromBuilding(b, levelIndex = 0) {
       segs = segs.flatMap(([s0, s1]) => {
         if (c1 <= s0 || c0 >= s1) return [[s0, s1]];
         const out = [];
-        if (c0 > s0) out.push([s0, c0]);
-        if (c1 < s1) out.push([c1, s1]);
+        if (c0 > s0) out.push([s0, c0 + 1]);          // stop right at the wall that's there: a gap would leave the room open
+        if (c1 < s1) out.push([c1 - 1, s1]);
         return out;
       });
     }
